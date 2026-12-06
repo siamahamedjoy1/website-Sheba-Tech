@@ -1,6 +1,6 @@
 export const sbTranslations = {
   bn: {
-    brand: 'CrewSync HQ',
+    brand: 'Sheba Tech',
     navOverview: 'ওভারভিউ',
     navLiveMap: 'লাইভ ফ্লিট ম্যাপ',
     navWorkers: 'কর্মী ব্যবস্থাপনা',
@@ -12,7 +12,7 @@ export const sbTranslations = {
     navProductDetails: 'প্রোডাক্ট ডিটেইলস',
     navNeedJob: 'নিড এ জব',
     adminLogin: 'অ্যাডমিন লগইন',
-    adminLoginDesc: 'CrewSync HQ স্মার্ট ফিল্ড অপারেশনস অ্যাডমিন প্যানেলে প্রবেশ করুন',
+    adminLoginDesc: 'Sheba Tech স্মার্ট ফিল্ড অপারেশনস অ্যাডমিন প্যানেলে প্রবেশ করুন',
     loginBtn: 'লগইন করুন',
     logout: 'লগআউট',
     welcomeAdmin: 'স্বাগতম, অ্যাডমিন',
@@ -76,7 +76,7 @@ export const sbTranslations = {
     success: 'সফলভাবে সম্পন্ন হয়েছে!',
   },
   en: {
-    brand: 'CrewSync HQ',
+    brand: 'Sheba Tech',
     navOverview: 'Overview',
     navLiveMap: 'Live Fleet Map',
     navWorkers: 'Workers Management',
@@ -88,7 +88,7 @@ export const sbTranslations = {
     navProductDetails: 'Product Details',
     navNeedJob: 'Need a Job',
     adminLogin: 'Admin Login',
-    adminLoginDesc: 'Access CrewSync HQ Smart Field Operations Portal',
+    adminLoginDesc: 'Access Sheba Tech Smart Field Operations Portal',
     loginBtn: 'Login',
     logout: 'Logout',
     welcomeAdmin: 'Welcome, Admin',

@@ -2,7 +2,7 @@ import { Language } from '../types/ops';
 
 export const translations = {
   bn: {
-    brand: 'CrewSync HQ',
+    brand: 'Sheba Tech',
     navFleet: 'লাইভ ফ্লিট ম্যাপ',
     navJobs: 'জব ও অ্যাসাইনমেন্ট',
     navHisab: 'হিসাব ও টিম',
@@ -103,7 +103,7 @@ export const translations = {
     noDataYet: 'কোনো রেকর্ড পাওয়া যায়নি',
   },
   en: {
-    brand: 'CrewSync HQ',
+    brand: 'Sheba Tech',
     navFleet: 'Live Fleet Map',
     navJobs: 'Jobs & Analytics',
     navHisab: 'Hisab & Team',

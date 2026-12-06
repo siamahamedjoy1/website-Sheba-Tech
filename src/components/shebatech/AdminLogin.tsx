@@ -586,7 +586,7 @@ export function AdminLogin({ lang, onToggleLang, onLogin }: AdminLoginProps) {
               <Layers className="w-4 h-4" />
             </div>
             <span className="text-sm font-bold tracking-tight text-slate-900 whitespace-nowrap">
-              CrewSync HQ
+              Sheba Tech
             </span>
           </div>
 
@@ -1130,7 +1130,7 @@ export function AdminLogin({ lang, onToggleLang, onLogin }: AdminLoginProps) {
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {lang === 'bn'
                             ? 'সরাসরি ড্যাশবোর্ড আনলক করুন'
-                            : 'Instant CrewSync HQ dashboard access'}
+                            : 'Instant Sheba Tech dashboard access'}
                         </div>
                       </div>
                     </button>
@@ -1205,7 +1205,7 @@ export function AdminLogin({ lang, onToggleLang, onLogin }: AdminLoginProps) {
 
         {/* Quiet Footer */}
         <footer className="relative z-20 w-full max-w-[1020px] mx-auto px-4 sm:px-6 pb-5 text-center sm:text-left text-[11px] text-slate-500">
-          CrewSync HQ · {lang === 'bn' ? 'জয় এজেন্ট স্মার্ট ফিল্ড অপারেশনস' : 'Joy Agent Smart Field Operations'}
+          Sheba Tech · {lang === 'bn' ? 'জয় এজেন্ট স্মার্ট ফিল্ড অপারেশনস' : 'Joy Agent Smart Field Operations'}
         </footer>
       </div>
     </MotionConfig>

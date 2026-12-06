@@ -34,7 +34,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('CrewSync HQ ErrorBoundary:', error, errorInfo);
+    console.error('Sheba Tech ErrorBoundary:', error, errorInfo);
   }
 
   private handleReset = () => {

@@ -416,7 +416,7 @@ export default function App() {
       <div className="min-h-screen bg-[var(--theme-canvas)] text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-3 text-center">
           <div className="w-11 h-11 rounded-2xl bg-[linear-gradient(135deg,var(--theme-hero-from),var(--theme-hero-to))] text-white flex items-center justify-center font-extrabold text-sm animate-pulse">
-            CS
+            ST
           </div>
           <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
             {lang === 'bn' ? 'অ্যাডমিন সেশন যাচাই করা হচ্ছে...' : 'Restoring your admin session...'}
@@ -715,7 +715,7 @@ export default function App() {
         <aside className="hidden lg:flex lg:w-[260px] lg:flex-col bg-[var(--theme-sidebar)] border-r border-[var(--theme-border)] shrink-0 transition-colors duration-200">
           <div className="h-[72px] px-5 flex items-center gap-3 shrink-0">
             <div className="w-9 h-9 rounded-full bg-[var(--theme-accent)] text-white flex items-center justify-center font-extrabold text-sm tracking-tight shrink-0">
-              CS
+              ST
             </div>
             <span className="text-[17px] font-bold tracking-tight text-slate-950 dark:text-white whitespace-nowrap">
               {st(lang, 'brand')}
@@ -747,7 +747,7 @@ export default function App() {
                 <div className="h-16 px-4 border-b border-[var(--theme-border)] flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-full bg-[var(--theme-accent)] text-white flex items-center justify-center font-extrabold text-xs">
-                      CS
+                      ST
                     </div>
                     <span className="text-base font-bold">{st(lang, 'brand')}</span>
                   </div>
@@ -1069,7 +1069,7 @@ export default function App() {
                     {currentAdmin?.name || 'Admin'}
                   </div>
                   <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[130px]">
-                    {currentAdmin?.userNumber || 'CrewSync Admin'}
+                    {currentAdmin?.userNumber || 'Sheba Tech Admin'}
                   </div>
                 </div>
               </div>
