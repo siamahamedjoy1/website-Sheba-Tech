@@ -1,0 +1,176 @@
+{
+  "entities": {
+    "Worker": {
+      "title": "Field Worker Profile",
+      "description": "Registered field technician or worker synced from existing Firebase project.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 1000 },
+        "isActive": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "lastSeen": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["name"]
+    },
+    "LocationPing": {
+      "title": "Live GPS Location Ping",
+      "description": "Real-time GPS coordinates reported by worker mobile apps.",
+      "type": "object",
+      "properties": {
+        "workerId": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["workerId", "lat", "lng"]
+    },
+    "Job": {
+      "title": "Field Service Job",
+      "description": "Job post or service ticket assigned to field workers and synced live with the Android app.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "googleMapUrl": { "type": "string", "format": "uri", "maxLength": 600 },
+        "serviceType": { "type": "string", "enum": ["ac", "fridge", "other"] },
+        "scheduledDate": { "type": "string", "maxLength": 20 },
+        "note": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending", "pending_approval", "assigned", "in_progress", "completed", "rejected", "cancelled"] },
+        "assignedTo": { "type": "string", "maxLength": 128 },
+        "assignedToName": { "type": "string", "maxLength": 120 },
+        "postedBy": { "type": "string", "maxLength": 128 },
+        "postedByName": { "type": "string", "maxLength": 120 },
+        "amount": { "type": "number" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" }
+      },
+      "required": ["customerName", "address", "status"]
+    },
+    "HisabEntry": {
+      "title": "Team Hisab Ledger Entry",
+      "description": "Financial income or expense entry for team Hisab tracking.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "enum": ["income", "expense"] },
+        "amount": { "type": "number" },
+        "workerName": { "type": "string", "maxLength": 120 },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["title", "type", "amount"]
+    },
+    "UserAdmin": {
+      "title": "Admin Panel User",
+      "description": "Admin user profile created on signup with manual approval gating (isApproved) and login history.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "userNumber": { "type": "string", "maxLength": 40 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "passwordHash": { "type": "string", "maxLength": 300 },
+        "isApproved": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["pending", "approved", "blocked"] },
+        "role": { "type": "string", "enum": ["admin"] },
+        "loginCount": { "type": "number" },
+        "lastLoginAt": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["name", "userNumber", "role", "isApproved"]
+    },
+    "ProductDetail": {
+      "title": "Product Detail & Request",
+      "description": "Product and spare-part requests submitted by field workers or added by admin.",
+      "type": "object",
+      "properties": {
+        "productName": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 100 },
+        "brand": { "type": "string", "maxLength": 100 },
+        "model": { "type": "string", "maxLength": 100 },
+        "productCode": { "type": "string", "maxLength": 100 },
+        "quantity": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 40 },
+        "unitPrice": { "type": "number" },
+        "amount": { "type": "number" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 300 },
+        "date": { "type": "string", "maxLength": 20 },
+        "month": { "type": "string", "maxLength": 10 },
+        "year": { "type": "string", "maxLength": 10 },
+        "time": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 1000 },
+        "imageUrl": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["productName", "quantity", "status"]
+    },
+    "NeedJobRequest": {
+      "title": "Need a Job Notification",
+      "description": "Notifications sent by field technicians or helpers who currently have no active job and are requesting new job assignments.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 120 },
+        "userPhone": { "type": "string", "maxLength": 40 },
+        "userPhotoUrl": { "type": "string", "maxLength": 1000 },
+        "role": { "type": "string", "maxLength": 60 },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 2000 },
+        "locationName": { "type": "string", "maxLength": 300 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "date": { "type": "string", "maxLength": 20 },
+        "time": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["pending", "assigned", "resolved", "dismissed"] },
+        "isRead": { "type": "boolean" }
+      },
+      "required": ["userId", "status"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/Worker" },
+      "description": "Existing field worker and user profiles."
+    },
+    "/locations/{locationId}": {
+      "schema": { "$ref": "#/entities/LocationPing" },
+      "description": "Existing real-time GPS location pings."
+    },
+    "/jobs/{jobId}": {
+      "schema": { "$ref": "#/entities/Job" },
+      "description": "Existing service jobs and assignments synced with the Android app."
+    },
+    "/hisab/{entryId}": {
+      "schema": { "$ref": "#/entities/HisabEntry" },
+      "description": "Existing team financial Hisab ledger entries."
+    },
+    "/user_admin/{adminId}": {
+      "schema": { "$ref": "#/entities/UserAdmin" },
+      "description": "Logged-in admin users with name, user number, and login history."
+    },
+    "/product_details/{productId}": {
+      "schema": { "$ref": "#/entities/ProductDetail" },
+      "description": "Product details and field worker product/part requests with approval workflow."
+    },
+    "/need_a_job/{requestId}": {
+      "schema": { "$ref": "#/entities/NeedJobRequest" },
+      "description": "Need a Job notifications from idle field workers requesting work."
+    },
+    "/job_needed/{requestId}": {
+      "schema": { "$ref": "#/entities/NeedJobRequest" },
+      "description": "Job Needed requests submitted by field workers seeking jobs."
+    }
+  }
+}

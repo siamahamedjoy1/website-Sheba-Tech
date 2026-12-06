@@ -1,0 +1,6 @@
+{
+  "name": "FieldPulse Ops",
+  "description": "Bilingual real-time fleet operations, live GPS tracking, smart job analytics, and team Hisab management dashboard synced with Joy Agent.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
