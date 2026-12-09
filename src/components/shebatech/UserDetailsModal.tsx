@@ -41,8 +41,9 @@ import {
   ShebaTechSalary,
   ShebaTechLiveLocation,
 } from '../../types/shebatech';
-import { isLiveNow } from '../../firebase/shebatechService';
+import { isLiveNow, normalizePhone11 } from '../../firebase/shebatechService';
 import { AnimatedDatePicker } from '../AnimatedDatePicker';
+import { JobIdBadge } from './JobIdBadge';
 
 interface UserDetailsModalProps {
   user: ShebaTechUser;
@@ -201,10 +202,14 @@ export function UserDetailsModal({
       .join('')
       .toUpperCase() || 'U';
 
-  const liveEntry = useMemo(
-    () => liveLocs.find((l) => l.userId === user.userId),
-    [liveLocs, user.userId]
-  );
+  const liveEntry = useMemo(() => {
+    const uPhone = normalizePhone11(user.phone) || normalizePhone11(user.userId);
+    return liveLocs.find(
+      (l) =>
+        l.userId === user.userId ||
+        (uPhone && (normalizePhone11(l.phone) === uPhone || normalizePhone11(l.userId) === uPhone))
+    );
+  }, [liveLocs, user.userId, user.phone]);
   const isUserLive = Boolean(liveEntry && isLiveNow(liveEntry));
 
   // Filter all collections for this specific user
@@ -1092,9 +1097,12 @@ export function UserDetailsModal({
                                 key={j.id}
                                 className="px-3 py-2 rounded-xl bg-[var(--theme-card)] border border-[var(--theme-border)] flex items-center justify-between gap-2 text-xs"
                               >
-                                <div className="min-w-0">
-                                  <div className="font-bold text-slate-900 dark:text-white truncate">
-                                    {j.customerName} · {j.serviceType.toUpperCase()}
+                                <div className="min-w-0 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-bold text-slate-900 dark:text-white truncate">
+                                      {j.customerName} · {j.serviceType.toUpperCase()}
+                                    </span>
+                                    <JobIdBadge jobId={j.jobId} lang={lang} variant="compact" />
                                   </div>
                                   <div className="text-[11px] text-slate-500 truncate flex items-center gap-1">
                                     <MapPin className="w-3 h-3 shrink-0" />
@@ -1306,9 +1314,12 @@ export function UserDetailsModal({
                           key={j.id}
                           className="p-3.5 rounded-2xl bg-[var(--theme-muted)]/60 border border-[var(--theme-border)] flex items-start justify-between gap-3 text-xs"
                         >
-                          <div className="min-w-0 space-y-1">
+                          <div className="min-w-0 space-y-1.5">
                             <div className="font-bold text-slate-950 dark:text-white truncate">
                               {j.customerName} · {j.serviceType.toUpperCase()}
+                            </div>
+                            <div>
+                              <JobIdBadge jobId={j.jobId} lang={lang} variant="compact" />
                             </div>
                             <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
                               {j.address}

@@ -47,6 +47,7 @@ import {
   copyTextToClipboard,
   extractAndLocateAddress,
 } from '../utils/locationHelpers';
+import { fetchStrTechLocationTrail } from '../firebase/shebatechService';
 
 export interface PinnedSearchAddress {
   id: string;
@@ -81,6 +82,7 @@ export interface FleetMapViewProps {
   onInspectWorker: (worker: WorkerRecord) => void;
   statusFilter?: 'all' | 'active' | 'inactive';
   onStatusFilterChange?: (filter: 'all' | 'active' | 'inactive') => void;
+  focusRequest?: { workerId: string; nonce: number } | null;
 }
 
 const DEFAULT_CENTER: google.maps.LatLngLiteral = { lat: 23.7997, lng: 90.3372 };
@@ -264,6 +266,7 @@ function GoogleMapInner({
   workerTrails,
   searchedPin,
   pinFocusTrigger,
+  focusRequest,
   placesSearchRef,
 }: {
   lang: Language;
@@ -282,8 +285,12 @@ function GoogleMapInner({
   workerTrails: Record<string, google.maps.LatLngLiteral[]>;
   searchedPin: PinnedSearchAddress | null;
   pinFocusTrigger: number;
+  focusRequest?: { workerId: string; nonce: number } | null;
   placesSearchRef: React.MutableRefObject<
-    ((query: string) => Promise<{
+    ((
+      query: string,
+      options?: { isDhakaRegion?: boolean }
+    ) => Promise<{
       lat: number;
       lng: number;
       formattedAddress: string;
@@ -306,39 +313,47 @@ function GoogleMapInner({
     }
   }, [status, onAuthFailure]);
 
-  // Expose modern Places API (New) Place.searchByText bridge biased to Dhaka, Uttara, Tongi, Gazipur & Bangladesh
+  // Expose modern Places API (New) Place.searchByText bridge supporting all 64 districts of Bangladesh
   useEffect(() => {
     if (!placesLib?.Place) {
       placesSearchRef.current = null;
       return;
     }
-    placesSearchRef.current = async (query: string) => {
-      const { places } = await placesLib.Place.searchByText({
+    placesSearchRef.current = async (query: string, options?: { isDhakaRegion?: boolean }) => {
+      const request: google.maps.places.SearchByTextRequest = {
         textQuery: query,
         fields: ['id', 'displayName', 'formattedAddress', 'location'],
         region: 'bd',
         language: 'en',
-        locationBias: {
-          center: { lat: 23.88, lng: 90.39 },
-          radius: 45000,
-        },
-        maxResultCount: 3,
-      });
+        maxResultCount: 4,
+        ...(options?.isDhakaRegion
+          ? {
+              locationBias: {
+                center: { lat: 23.88, lng: 90.39 },
+                radius: 45000,
+              },
+            }
+          : {}),
+      };
+      const { places } = await placesLib.Place.searchByText(request);
       if (!places?.length) return null;
 
-      // Prefer first result inside Bangladesh geographical bounds (20.5..26.7 N, 88.0..92.7 E)
+      // Prefer first result inside Bangladesh geographical bounds (20.3..26.75 N, 88.0..92.75 E)
       const inBangladesh = places.find((p) => {
         if (!p.location) return false;
         const pLat = p.location.lat();
         const pLng = p.location.lng();
-        return pLat >= 20.5 && pLat <= 26.7 && pLng >= 88.0 && pLng <= 92.7;
+        return pLat >= 20.3 && pLat <= 26.75 && pLng >= 88.0 && pLng <= 92.75;
       });
       const match = inBangladesh || places[0];
       if (!match?.location) return null;
+      const lat = match.location.lat();
+      const lng = match.location.lng();
+      if (lat < 20.3 || lat > 26.75 || lng < 88.0 || lng > 92.75) return null;
 
       return {
-        lat: match.location.lat(),
-        lng: match.location.lng(),
+        lat,
+        lng,
         formattedAddress: match.formattedAddress || match.displayName || query,
         placeId: match.id || '',
       };
@@ -367,45 +382,78 @@ function GoogleMapInner({
     [map]
   );
 
-  const fitFleetBounds = useCallback(() => {
-    if (!map || typeof google === 'undefined') return;
-    const located = filteredWorkers
-      .filter((w) => w.lat !== null && w.lng !== null)
-      .map((w) => ({ lat: w.lat!, lng: w.lng! }));
-
-    if (located.length === 0) {
-      map.panTo(DEFAULT_CENTER);
-      map.setZoom(OVERVIEW_AUTO_ZOOM);
-      return;
+  // Pan & select immediately when triggered externally from a worker card
+  useEffect(() => {
+    if (!map || !focusRequest) return;
+    const target = allWorkers.find((w) => w.id === focusRequest.workerId);
+    if (!target) return;
+    setSelectedWorker(target);
+    if (target.lat !== null && target.lng !== null) {
+      map.panTo({ lat: target.lat, lng: target.lng });
+      map.setZoom(16);
     }
-    if (located.length === 1) {
-      map.panTo(located[0]);
-      map.setZoom(OVERVIEW_AUTO_ZOOM);
-      return;
-    }
+  }, [map, focusRequest, allWorkers, setSelectedWorker]);
 
-    const overviewLayout = computeRadialSpiderfyLayout(
-      filteredWorkers,
-      OVERVIEW_AUTO_ZOOM,
-      'auto'
-    );
-    const bounds = new google.maps.LatLngBounds();
-    located.forEach((p) => bounds.extend(p));
-    [...overviewLayout.singles, ...overviewLayout.spiderfied].forEach((item) => {
-      bounds.extend({ lat: item.displayLat, lng: item.displayLng });
-    });
-    if (myGps) bounds.extend(myGps);
-    if (searchedPin) bounds.extend({ lat: searchedPin.lat, lng: searchedPin.lng });
-
-    // Cap auto-fit zoom at city/neighborhood overview level so co-located pins never zoom to rooftop level
-    google.maps.event.addListenerOnce(map, 'bounds_changed', () => {
-      const currentZoom = map.getZoom();
-      if (currentZoom !== undefined && currentZoom > OVERVIEW_AUTO_ZOOM) {
+  const fitFleetBounds = useCallback(
+    (preferFocusCluster = false) => {
+      if (!map || typeof google === 'undefined') return;
+      const locatedWorkers = filteredWorkers.filter((w) => w.lat !== null && w.lng !== null);
+      if (locatedWorkers.length === 0) {
+        map.panTo(DEFAULT_CENTER);
         map.setZoom(OVERVIEW_AUTO_ZOOM);
+        return;
       }
-    });
-    map.fitBounds(bounds, { top: 96, right: 64, bottom: 132, left: 64 });
-  }, [map, filteredWorkers, myGps, searchedPin]);
+
+      let targetWorkers = locatedWorkers;
+      if (preferFocusCluster && statusFilter === 'all' && locatedWorkers.length > 1) {
+        const lats = locatedWorkers.map((w) => w.lat!);
+        const lngs = locatedWorkers.map((w) => w.lng!);
+        const crossContinent =
+          Math.max(...lats) - Math.min(...lats) > 10 || Math.max(...lngs) - Math.min(...lngs) > 10;
+        if (crossContinent) {
+          const activeLocated = locatedWorkers.filter((w) => w.isActive);
+          const bdLocated = locatedWorkers.filter(
+            (w) => w.lat! >= 20 && w.lat! <= 27 && w.lng! >= 87 && w.lng! <= 93
+          );
+          if (activeLocated.length > 0) {
+            targetWorkers = activeLocated;
+          } else if (bdLocated.length > 0) {
+            targetWorkers = bdLocated;
+          }
+        }
+      }
+
+      const located = targetWorkers.map((w) => ({ lat: w.lat!, lng: w.lng! }));
+      if (located.length === 1) {
+        map.panTo(located[0]);
+        map.setZoom(OVERVIEW_AUTO_ZOOM);
+        return;
+      }
+
+      const overviewLayout = computeRadialSpiderfyLayout(
+        targetWorkers,
+        OVERVIEW_AUTO_ZOOM,
+        'auto'
+      );
+      const bounds = new google.maps.LatLngBounds();
+      located.forEach((p) => bounds.extend(p));
+      [...overviewLayout.singles, ...overviewLayout.spiderfied].forEach((item) => {
+        bounds.extend({ lat: item.displayLat, lng: item.displayLng });
+      });
+      if (myGps) bounds.extend(myGps);
+      if (searchedPin) bounds.extend({ lat: searchedPin.lat, lng: searchedPin.lng });
+
+      // Cap auto-fit zoom at city/neighborhood overview level so co-located pins never zoom to rooftop level
+      google.maps.event.addListenerOnce(map, 'bounds_changed', () => {
+        const currentZoom = map.getZoom();
+        if (currentZoom !== undefined && currentZoom > OVERVIEW_AUTO_ZOOM) {
+          map.setZoom(OVERVIEW_AUTO_ZOOM);
+        }
+      });
+      map.fitBounds(bounds, { top: 96, right: 64, bottom: 132, left: 64 });
+    },
+    [map, filteredWorkers, statusFilter, myGps, searchedPin]
+  );
 
   // Auto-fit once on initial worker load and whenever statusFilter changes (never overrides user's manual zoom on live GPS ticks)
   const lastAutoFitTriggerRef = useRef<string>('');
@@ -417,7 +465,7 @@ function GoogleMapInner({
     lastAutoFitTriggerRef.current = triggerKey;
 
     const timer = setTimeout(() => {
-      fitFleetBounds();
+      fitFleetBounds(true);
     }, 80);
     return () => clearTimeout(timer);
   }, [map, statusFilter, filteredWorkers, fitFleetBounds]);
@@ -435,7 +483,7 @@ function GoogleMapInner({
     [filteredWorkers, zoom]
   );
 
-  // Real overall team stats matching Screenshot 2
+  // Real overall team stats from Str Tech database
   const totalActiveCount = allWorkers.filter((w) => w.isActive).length;
   const totalInactiveCount = allWorkers.length - totalActiveCount;
 
@@ -566,12 +614,12 @@ function GoogleMapInner({
 
       {/* Top Floating Control Bar matching Screenshot 2 */}
       <div className="absolute top-4 left-4 right-4 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3 text-xs">
-        {/* Title and Active / Inactive Badge */}
-        <div className="flex items-center gap-3">
+        {/* Title and Live / Active / Inactive Badge */}
+        <div className="flex items-center gap-3 flex-wrap">
           <span className="text-sm font-bold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            Live Team Locations
+            {lang === 'bn' ? 'লাইভ টিম লোকেশন' : 'Live Team Locations'}
           </span>
-          <div className="flex items-center gap-2 font-mono text-xs font-semibold">
+          <div className="flex items-center gap-2 font-mono text-xs font-semibold flex-wrap">
             <span className="flex items-center gap-1.5 text-emerald-600">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
               <span>{totalActiveCount} Active</span>
@@ -676,10 +724,25 @@ function GoogleMapInner({
             <span>Zoom to Exact Spot</span>
           </button>
 
+          {/* Route Trail Toggle */}
+          <button
+            type="button"
+            onClick={onToggleLiveRoute}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-bold transition-colors whitespace-nowrap shadow-xs ${
+              showLiveRoute
+                ? 'border-blue-600 bg-blue-600 text-white'
+                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50'
+            }`}
+            title={lang === 'bn' ? 'সর্বশেষ গতিপথ রুট দেখান' : 'Show movement trail'}
+          >
+            <RouteIcon className="w-3.5 h-3.5" />
+            <span>{lang === 'bn' ? 'রুট' : 'Route'}</span>
+          </button>
+
           {/* Fit All Pins */}
           <button
             type="button"
-            onClick={fitFleetBounds}
+            onClick={() => fitFleetBounds(false)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-50 transition-colors whitespace-nowrap shadow-xs"
           >
             <Maximize2 className="w-3.5 h-3.5" />
@@ -712,7 +775,7 @@ function GoogleMapInner({
             </div>
 
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-base font-extrabold text-slate-900 dark:text-slate-100 truncate">
                   {selectedWorker.name}
                 </span>
@@ -724,42 +787,66 @@ function GoogleMapInner({
                       : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
                   }`}
                 >
-                  {selectedWorker.isActive ? 'Active (লাইভ অবস্থান)' : 'Inactive (সর্বশেষ রেকর্ডকৃত অবস্থান)'}
+                  {selectedWorker.isActive
+                    ? lang === 'bn'
+                      ? '● অ্যাক্টিভ (লাইভ অবস্থান)'
+                      : '● Active (Live)'
+                    : lang === 'bn'
+                      ? 'ইনঅ্যাক্টিভ (শেষ অবস্থান)'
+                      : 'Inactive (Last Location)'}
                 </span>
               </div>
               <div className="text-xs text-slate-500 font-mono mt-0.5 truncate">
                 {selectedWorker.lat !== null && selectedWorker.lng !== null
-                  ? `${selectedWorker.lat.toFixed(5)}, ${selectedWorker.lng.toFixed(5)} · ${selectedWorker.lat.toFixed(6)}, ${selectedWorker.lng.toFixed(6)} (location_pings.root.latitude)`
-                  : 'No GPS Coordinates'}
+                  ? `${selectedWorker.lat.toFixed(6)}, ${selectedWorker.lng.toFixed(6)}${
+                      selectedWorker.trackerUid ? ` · ${selectedWorker.trackerUid}` : ''
+                    }`
+                  : lang === 'bn'
+                    ? 'কোনো GPS লোকেশন পাওয়া যায়নি'
+                    : 'No GPS Coordinates'}
               </div>
             </div>
           </div>
 
-          {/* Right Status Timeline Chips matching Screenshot 2 */}
+          {/* Right Real Telemetry Chips */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <div className="px-3.5 py-1.5 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 flex items-center gap-1.5 font-semibold shadow-xs">
+            <div className="px-3 py-1.5 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 flex items-center gap-1.5 font-semibold shadow-xs">
               <Clock className="w-3.5 h-3.5 text-blue-600" />
-              <span>On The Way 06:42 PM</span>
+              <span>{selectedWorker.statusLabel}</span>
             </div>
-            <div className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1.5 font-medium shadow-xs">
-              <Clock className="w-3.5 h-3.5 text-slate-400" />
-              <span>Arrived (Click to set)</span>
-            </div>
-            <div className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1.5 font-medium shadow-xs">
-              <span className="text-slate-400">🔧</span>
-              <span>Started (Click to set)</span>
-            </div>
-            <div className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center gap-1.5 font-medium shadow-xs">
-              <span className="text-slate-400">✅</span>
-              <span>Finished (Click to set)</span>
-            </div>
+            {typeof selectedWorker.acc === 'number' && (
+              <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono font-medium shadow-xs">
+                ±{Math.round(selectedWorker.acc)}m GPS
+              </div>
+            )}
+            {typeof selectedWorker.bat === 'number' && (
+              <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono font-medium shadow-xs">
+                🔋 {selectedWorker.bat}%
+              </div>
+            )}
+            {selectedWorker.networkType && (
+              <div className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-300 font-mono font-semibold shadow-xs">
+                {selectedWorker.networkType}
+              </div>
+            )}
+            {selectedWorker.lat !== null && selectedWorker.lng !== null && (
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${selectedWorker.lat},${selectedWorker.lng}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-semibold inline-flex items-center gap-1.5 shadow-xs"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{lang === 'bn' ? 'ম্যাপে ওপেন' : 'Open Maps'}</span>
+              </a>
+            )}
 
             <button
               type="button"
               onClick={() => onAssignWorker(selectedWorker)}
-              className="ml-2 px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 shadow-sm"
+              className="ml-1 px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 shadow-sm"
             >
-              Assign Job
+              {lang === 'bn' ? 'জব অ্যাসাইন' : 'Assign Job'}
             </button>
           </div>
         </div>
@@ -809,12 +896,31 @@ function SpatialRadarFallbackMap({
   );
 
   const bounds = useMemo(() => {
+    let targetLocated = located;
+    if (statusFilter === 'all' && located.length > 1) {
+      const rawLats = located.map((w) => w.lat!);
+      const rawLngs = located.map((w) => w.lng!);
+      const crossContinent =
+        Math.max(...rawLats) - Math.min(...rawLats) > 10 ||
+        Math.max(...rawLngs) - Math.min(...rawLngs) > 10;
+      if (crossContinent) {
+        const activeLocated = located.filter((w) => w.isActive);
+        const bdLocated = located.filter(
+          (w) => w.lat! >= 20 && w.lat! <= 27 && w.lng! >= 87 && w.lng! <= 93
+        );
+        if (activeLocated.length > 0) targetLocated = activeLocated;
+        else if (bdLocated.length > 0) targetLocated = bdLocated;
+      }
+    }
+    const targetIds = new Set(targetLocated.map((w) => w.id));
     const pts = [
-      ...located.map((w) => ({ lat: w.lat!, lng: w.lng! })),
-      ...[...layout.singles, ...layout.spiderfied].map((item) => ({
-        lat: item.displayLat,
-        lng: item.displayLng,
-      })),
+      ...targetLocated.map((w) => ({ lat: w.lat!, lng: w.lng! })),
+      ...[...layout.singles, ...layout.spiderfied]
+        .filter((item) => targetIds.has(item.worker.id))
+        .map((item) => ({
+          lat: item.displayLat,
+          lng: item.displayLng,
+        })),
       ...(searchedPin ? [{ lat: searchedPin.lat, lng: searchedPin.lng }] : []),
     ];
     if (pts.length === 0) {
@@ -831,7 +937,7 @@ function SpatialRadarFallbackMap({
       centerLng: (minLng + maxLng) / 2,
       spanDeg: Math.max(0.032, (maxLat - minLat) * 1.6, (maxLng - minLng) * 1.6),
     };
-  }, [located, layout]);
+  }, [located, layout, searchedPin, statusFilter]);
 
   const project = useCallback(
     (lat: number, lng: number) => {
@@ -1065,8 +1171,12 @@ function SpatialRadarFallbackMap({
               </div>
               <div className="text-xs text-slate-500 font-mono mt-0.5 truncate">
                 {selectedWorker.lat !== null && selectedWorker.lng !== null
-                  ? `${selectedWorker.lat.toFixed(5)}, ${selectedWorker.lng.toFixed(5)} · ${selectedWorker.lat.toFixed(6)}, ${selectedWorker.lng.toFixed(6)} (location_pings.root.latitude)`
-                  : 'No GPS Coordinates'}
+                  ? `${selectedWorker.lat.toFixed(6)}, ${selectedWorker.lng.toFixed(6)}${
+                      selectedWorker.trackerUid ? ` · ${selectedWorker.trackerUid}` : ''
+                    }`
+                  : lang === 'bn'
+                    ? 'কোনো GPS লোকেশন পাওয়া যায়নি'
+                    : 'No GPS Coordinates'}
               </div>
             </div>
           </div>
@@ -1094,6 +1204,7 @@ export function FleetMapView({
   onInspectWorker,
   statusFilter: externalStatusFilter,
   onStatusFilterChange,
+  focusRequest,
 }: FleetMapViewProps) {
   const apiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim() || '';
   const [mapsAuthFailed, setMapsAuthFailed] = useState(() => Boolean(window.__gmpMapErrorCode));
@@ -1108,15 +1219,24 @@ export function FleetMapView({
     onStatusFilterChange?.(tab);
   };
 
-  // Default selected worker to first active worker or first worker in list
+  // Default selected worker to first live/active worker or first worker in list
   const [selectedWorker, setSelectedWorker] = useState<WorkerRecord | null>(() => {
-    return workers.find((w) => w.isActive) || workers[0] || null;
+    return workers.find((w) => w.isLiveNow) || workers.find((w) => w.isActive) || workers[0] || null;
   });
 
-  // Keep selected worker updated if workers change
+  // Sync selectedWorker with fresh real-time GPS updates
   useEffect(() => {
-    if (!selectedWorker && workers.length > 0) {
-      setSelectedWorker(workers.find((w) => w.isActive) || workers[0] || null);
+    if (workers.length === 0) {
+      if (selectedWorker !== null) setSelectedWorker(null);
+      return;
+    }
+    if (!selectedWorker) {
+      setSelectedWorker(workers.find((w) => w.isLiveNow) || workers.find((w) => w.isActive) || workers[0]);
+      return;
+    }
+    const fresh = workers.find((w) => w.id === selectedWorker.id);
+    if (fresh && fresh !== selectedWorker) {
+      setSelectedWorker(fresh);
     }
   }, [workers, selectedWorker]);
 
@@ -1145,6 +1265,38 @@ export function FleetMapView({
       return changed ? next : prev;
     });
   }, [workers]);
+
+  // Fetch historical Str Tech ping trail on demand when Route toggle is active
+  const fetchedTrailIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!showLiveRoute || !selectedWorker) return;
+    const workerId = selectedWorker.id;
+    if (fetchedTrailIdsRef.current.has(workerId)) return;
+    fetchedTrailIdsRef.current.add(workerId);
+
+    let cancelled = false;
+    void fetchStrTechLocationTrail(workerId, 30).then((pts) => {
+      if (cancelled || pts.length === 0) return;
+      const trailPts = pts.map((p) => ({ lat: p.lat, lng: p.lng }));
+      if (selectedWorker.lat !== null && selectedWorker.lng !== null) {
+        const last = trailPts[trailPts.length - 1];
+        if (
+          !last ||
+          Math.abs(last.lat - selectedWorker.lat) > 0.00003 ||
+          Math.abs(last.lng - selectedWorker.lng) > 0.00003
+        ) {
+          trailPts.push({ lat: selectedWorker.lat, lng: selectedWorker.lng });
+        }
+      }
+      setWorkerTrails((prev) => ({
+        ...prev,
+        [workerId]: trailPts,
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showLiveRoute, selectedWorker]);
 
   useEffect(() => {
     const onMapErr = (ev: Event) => {
@@ -1203,7 +1355,10 @@ export function FleetMapView({
   const [recentPins, setRecentPins] = useState<PinnedSearchAddress[]>([]);
   const [copiedMode, setCopiedMode] = useState<'full' | 'link' | null>(null);
   const placesSearchRef = useRef<
-    ((query: string) => Promise<{
+    ((
+      query: string,
+      options?: { isDhakaRegion?: boolean }
+    ) => Promise<{
       lat: number;
       lng: number;
       formattedAddress: string;
@@ -1360,6 +1515,7 @@ export function FleetMapView({
               workerTrails={workerTrails}
               searchedPin={searchedPin}
               pinFocusTrigger={pinFocusTrigger}
+              focusRequest={focusRequest}
               placesSearchRef={placesSearchRef}
             />
           </APIProvider>
@@ -1445,8 +1601,8 @@ export function FleetMapView({
                 }}
                 placeholder={
                   lang === 'bn'
-                    ? 'গ্রাহকের সম্পূর্ণ তথ্য বা টিকেট পেস্ট করুন...\nযেমন: নাম, ফোন, Dewancity Uttara / রোড ৫, সেক্টর ৭, উত্তরা, ঢাকা'
-                    : 'Paste full customer ticket with name, phone, and Bangladesh address...'
+                    ? 'বাংলাদেশের যেকোনো জেলার ঠিকানা, টিকেট বা Google Maps লিংক পেস্ট করুন...\nযেমন: আম্বরখানা, সিলেট / রোড ৫, সেক্টর ৭, উত্তরা / বগুড়া সদর'
+                    : 'Paste any Bangladesh address, customer ticket, GPS coords, or Google Maps link...'
                 }
                 className="w-full px-4 pt-3.5 pb-2.5 bg-transparent text-xs leading-relaxed text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-none"
               />
@@ -1459,7 +1615,7 @@ export function FleetMapView({
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-[#2a2e36] border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 font-medium transition-colors shadow-2xs"
                 >
                   <MapPin className="w-3 h-3" />
-                  <span>{lang === 'bn' ? 'উত্তরা নমুনা' : 'Uttara Sample'}</span>
+                  <span>{lang === 'bn' ? 'নমুনা টিকেট' : 'Sample Ticket'}</span>
                 </button>
                 <span className="text-[10px] text-slate-400 font-mono">
                   Ctrl+Enter
@@ -1472,7 +1628,7 @@ export function FleetMapView({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   <span className="text-blue-600 dark:text-blue-400 font-bold">Joy Agent</span>
-                  {lang === 'bn' ? ' · ফাস্ট বাংলাদেশ মোড' : ' · Fast Bangladesh Mode'}
+                  {lang === 'bn' ? ' · সারা বাংলাদেশ (৬৪ জেলা)' : ' · All-Bangladesh Mode'}
                 </span>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400">
                   No House/Flat

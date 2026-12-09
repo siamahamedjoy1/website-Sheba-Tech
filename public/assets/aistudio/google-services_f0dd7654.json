@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "80673378409",
+    "project_id": "str-tech",
+    "storage_bucket": "str-tech.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:80673378409:android:aaa26cfcf30f0cdc4b92f8",
+        "android_client_info": {
+          "package_name": "com.aistudio.strtech.qwmtxz"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBqGEqHwfvGNqqn2G3IJMJfg2gXkYFIozg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

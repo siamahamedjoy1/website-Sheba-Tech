@@ -32,6 +32,7 @@ import {
   ShieldCheck,
   CheckCheck,
   RotateCw,
+  Hash,
 } from 'lucide-react';
 import { ShebaTechJob, ShebaTechUser, ServiceType, ShebaTechUserAdmin, JobStatus } from '../../types/shebatech';
 import { createJob, updateJob, deleteJobDoc } from '../../firebase/shebatechService';
@@ -45,6 +46,7 @@ import {
   extractAndLocateAddress,
 } from '../../utils/locationHelpers';
 import { Tilt3DCard, FloatingIsoCube3D, AnimatedCounter3D } from './Motion3DPrimitives';
+import { JobIdBadge } from './JobIdBadge';
 
 interface JobsTabProps {
   lang: 'bn' | 'en';
@@ -74,6 +76,8 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
   const [actionToast, setActionToast] = useState<string | null>(null);
 
   // New Job Form State
+  const [jobId, setJobId] = useState('');
+  const [pendingJobIds, setPendingJobIds] = useState<Record<string, string>>({});
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [address, setAddress] = useState('');
@@ -129,6 +133,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
       const q = searchQuery.toLowerCase().trim();
       const matchesSearch =
         !q ||
+        (j.jobId && j.jobId.toLowerCase().includes(q)) ||
         (j.customerName && j.customerName.toLowerCase().includes(q)) ||
         (j.customerPhone && j.customerPhone.includes(q)) ||
         (j.address && j.address.toLowerCase().includes(q)) ||
@@ -145,6 +150,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
   };
 
   const handleOpenCreate = () => {
+    setJobId('');
     setCustomerName('');
     setCustomerPhone('');
     setAddress('');
@@ -177,6 +183,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
 
   const handleCopyModalDetails = async () => {
     const msg = buildWorkerShareMessage({
+      jobId: jobId.trim() || null,
       customerName,
       customerPhone,
       fullAddress: address,
@@ -199,6 +206,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
         ? buildGoogleMapsPinUrl(job.geo.lat, job.geo.lng)
         : '');
     const msg = buildWorkerShareMessage({
+      jobId: job.jobId || null,
       customerName: job.customerName,
       customerPhone: job.customerPhone,
       fullAddress: job.address,
@@ -216,12 +224,29 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanJobId = jobId.trim();
+    if (!cleanJobId) {
+      setFormError(
+        lang === 'bn'
+          ? 'জব আইডি দেওয়া বাধ্যতামূলক! জব আইডি ছাড়া ডাটা সেন্ড করা যাবে না।'
+          : 'Job ID is required — cannot submit without a Job ID.'
+      );
+      return;
+    }
     const worker = users.find((u) => u.userId === assignedTo);
-    if (!customerName || !address) return;
+    if (!customerName.trim() || !address.trim()) {
+      setFormError(
+        lang === 'bn'
+          ? 'গ্রাহকের নাম এবং ঠিকানা অবশ্যই দিতে হবে।'
+          : 'Customer name and address are required.'
+      );
+      return;
+    }
     setFormError(null);
 
     try {
       await createJob({
+        jobId: cleanJobId,
         assignedTo,
         assignedToName: worker?.name || 'Worker',
         createdBy: currentAdmin?.id || currentAdmin?.userNumber || 'admin_master',
@@ -238,7 +263,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
         note: note.trim() || undefined,
       });
       setModalOpen(false);
-      setActionToast('নতুন জব সফলভাবে তৈরি ও বরাদ্দ করা হয়েছে!');
+      setActionToast(`নতুন জব (${cleanJobId}) সফলভাবে তৈরি ও বরাদ্দ করা হয়েছে!`);
       setTimeout(() => setActionToast(null), 3000);
     } catch (err: unknown) {
       setFormError(err instanceof Error ? err.message : 'জব তৈরি করতে সমস্যা হয়েছে।');
@@ -248,6 +273,12 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
   // Quick Approve & Assign Handler
   const handleApproveAndAssign = async (job: ShebaTechJob) => {
     if (!job.id) return;
+    const resolvedJobId = (pendingJobIds[job.id] || job.jobId || '').trim();
+    if (!resolvedJobId) {
+      setActionToast('অনুমোদন ও অ্যাসাইন করতে অবশ্যই একটি জব আইডি লিখুন!');
+      setTimeout(() => setActionToast(null), 3000);
+      return;
+    }
     setActingJobId(job.id);
 
     const targetWorkerId = selectedWorkersForJobs[job.id] || job.assignedTo;
@@ -255,11 +286,12 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
 
     try {
       await updateJob(job.id, {
+        jobId: resolvedJobId,
         status: 'assigned',
         assignedTo: worker ? worker.userId : job.assignedTo,
         assignedToName: worker ? worker.name : job.assignedToName,
       });
-      setActionToast(`জব সফলভাবে অনুমোদিত এবং ${worker?.name || 'কর্মী'}-এর কাছে পৌঁছে দেওয়া হয়েছে!`);
+      setActionToast(`জব (${resolvedJobId}) অনুমোদিত ও ${worker?.name || 'কর্মী'}-এর কাছে বরাদ্দ করা হয়েছে!`);
       setTimeout(() => setActionToast(null), 3000);
     } finally {
       setActingJobId(null);
@@ -511,11 +543,11 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
           </div>
 
           {/* Search Input */}
-          <div className="relative flex items-center min-w-[220px]">
+          <div className="relative flex items-center min-w-[230px]">
             <Search className="w-3.5 h-3.5 absolute left-3 text-slate-400" />
             <input
               type="text"
-              placeholder="গ্রাহক, ফোন বা কর্মী খুঁজুন..."
+              placeholder="জব আইডি, গ্রাহক, ফোন বা কর্মী খুঁজুন..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-8 pr-3 py-1.5 text-xs rounded-xl bg-[var(--theme-muted)] border border-transparent focus:border-[var(--theme-accent)] focus:bg-[var(--theme-card)] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
@@ -688,6 +720,11 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
                       </button>
                     </div>
 
+                    {/* Job ID Row with Copy Button or Empty State */}
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <JobIdBadge jobId={job.jobId} lang={lang} />
+                    </div>
+
                     {/* Status Badge + Metadata Chips (Matches Full-time · Location in reference) */}
                     <div className="flex flex-wrap items-center gap-2 mb-3 text-[11px]">
                       <span className={`px-2.5 py-0.5 rounded-full font-bold border text-[10px] ${statusBadge.classes}`}>
@@ -753,6 +790,27 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
                         placeholder="কর্মী বাছাই করুন"
                       />
                     </div>
+
+                    {/* Mandatory Job ID input when approving a pending request without a Job ID */}
+                    {job.status === 'pending_approval' && !job.jobId && job.id && (
+                      <div className="mb-3">
+                        <label className="block text-[10px] font-bold text-amber-700 dark:text-amber-300 mb-1">
+                          {lang === 'bn' ? 'অ্যাসাইনের আগে জব আইডি দিন *' : 'Enter Job ID before assigning *'}
+                        </label>
+                        <div className="relative">
+                          <Hash className="w-3.5 h-3.5 text-amber-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={pendingJobIds[job.id] || ''}
+                            onChange={(e) =>
+                              setPendingJobIds((prev) => ({ ...prev, [job.id!]: e.target.value }))
+                            }
+                            placeholder={lang === 'bn' ? 'যেমন: JOB-1024' : 'e.g. JOB-1024'}
+                            className="w-full pl-8 pr-3 py-2 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-amber-500"
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {/* Action Buttons for Approval & Operations */}
                     <div className="flex items-center gap-2">
@@ -843,6 +901,7 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 text-slate-500 font-medium">
                 <tr>
+                  <th className="px-4 py-3">{st(lang, 'jobIdLabel')}</th>
                   <th className="px-4 py-3">{st(lang, 'customer')}</th>
                   <th className="px-4 py-3">{st(lang, 'address')}</th>
                   <th className="px-4 py-3">{st(lang, 'serviceType')}</th>
@@ -874,6 +933,9 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
 
                   return (
                     <tr key={job.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/50">
+                      <td className="px-4 py-3.5 whitespace-nowrap">
+                        <JobIdBadge jobId={job.jobId} lang={lang} variant="compact" />
+                      </td>
                       <td className="px-4 py-3.5">
                         <div className="flex items-center gap-3">
                           <div className="relative shrink-0">
@@ -1010,6 +1072,35 @@ export function JobsTab({ lang, jobs, users, currentAdmin, preselectedWorkerId }
                   <span>{formError}</span>
                 </div>
               )}
+
+              {/* Mandatory Job ID Field */}
+              <div className="p-3.5 rounded-2xl bg-indigo-50/75 dark:bg-indigo-950/25 border border-indigo-200/90 dark:border-indigo-900/60 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                    <Hash className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                    <span>{st(lang, 'jobIdLabel')} *</span>
+                  </label>
+                  <span className="px-2 py-0.5 rounded-md bg-rose-500/12 text-rose-600 dark:text-rose-400 text-[10px] font-bold">
+                    {lang === 'bn' ? 'বাধ্যতামূলক' : 'Required'}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  value={jobId}
+                  onChange={(e) => {
+                    setJobId(e.target.value);
+                    if (formError) setFormError(null);
+                  }}
+                  placeholder={lang === 'bn' ? 'যেমন: ST-1001 বা যেকোনো জব আইডি লিখুন' : 'e.g. ST-1001'}
+                  className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-950 border border-indigo-200 dark:border-indigo-800 rounded-xl font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  required
+                />
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                  {lang === 'bn'
+                    ? 'জব আইডি ছাড়া কোনোভাবেই জব ডাটা পাঠানো যাবে না।'
+                    : 'A Job ID must be provided before submitting.'}
+                </p>
+              </div>
 
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">

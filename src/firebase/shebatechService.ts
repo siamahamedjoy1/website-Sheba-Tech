@@ -2,7 +2,9 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getDocsFromServer,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -16,11 +18,19 @@ import {
   limit,
   increment,
 } from 'firebase/firestore';
-import { db, OperationType, handleFirestoreError } from './client';
+import {
+  db,
+  trackerDb,
+  OperationType,
+  handleFirestoreError,
+  isFirestoreQuotaExceededError,
+  isFirestoreOfflineError,
+} from './client';
 import {
   ShebaTechAdminConfig,
   ShebaTechUser,
   ShebaTechLiveLocation,
+  StrTechSyncStatus,
   ShebaTechJob,
   ShebaTechAccount,
   ShebaTechHelperAssignment,
@@ -64,7 +74,9 @@ export type AdminAuthErrorCode =
   | 'PENDING_APPROVAL'
   | 'BLOCKED'
   | 'MISSING_PASSWORD_SETUP'
-  | 'VALIDATION_ERROR';
+  | 'VALIDATION_ERROR'
+  | 'QUOTA_EXCEEDED'
+  | 'SERVICE_UNAVAILABLE';
 
 export class AdminAuthError extends Error {
   code: AdminAuthErrorCode;
@@ -87,30 +99,79 @@ function normalizeAdminPhone(raw: string): { display: string; digits: string; al
   return { display, digits, altDigits };
 }
 
+async function getDocWithRetry(ref: ReturnType<typeof doc>) {
+  try {
+    return await getDoc(ref);
+  } catch (err) {
+    if (!isFirestoreOfflineError(err)) {
+      throw err;
+    }
+    await new Promise((r) => setTimeout(r, 450));
+    try {
+      return await getDocFromServer(ref);
+    } catch {
+      return await getDoc(ref);
+    }
+  }
+}
+
+async function safeJsonResponse<T>(res: Response): Promise<T | null> {
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.toLowerCase().includes('application/json')) {
+    return null;
+  }
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
 async function findAdminDocSnapshot(mobileNumber: string) {
   const { display, digits, altDigits } = normalizeAdminPhone(mobileNumber);
   const candidateIds = [digits, ...altDigits].filter(Boolean).map((d) => `admin_${d}`.slice(0, 128));
 
+  let lastOfflineErr: unknown = null;
   for (const id of candidateIds) {
-    const ref = doc(db, 'user_admin', id);
-    const snap = await getDoc(ref);
-    if (snap.exists()) {
-      return snap;
+    try {
+      const ref = doc(db, 'user_admin', id);
+      const snap = await getDocWithRetry(ref);
+      if (snap.exists()) {
+        return snap;
+      }
+    } catch (err) {
+      if (isFirestoreOfflineError(err)) {
+        lastOfflineErr = err;
+      } else {
+        throw err;
+      }
     }
   }
 
-  const byUserNumber = await getDocs(
-    query(collection(db, 'user_admin'), where('userNumber', '==', display), limit(1))
-  );
-  if (!byUserNumber.empty) {
-    return byUserNumber.docs[0];
+  try {
+    const byUserNumber = await getDocs(
+      query(collection(db, 'user_admin'), where('userNumber', '==', display), limit(1))
+    );
+    if (!byUserNumber.empty) {
+      return byUserNumber.docs[0];
+    }
+
+    const byPhone = await getDocs(
+      query(collection(db, 'user_admin'), where('phone', '==', display), limit(1))
+    );
+    if (!byPhone.empty) {
+      return byPhone.docs[0];
+    }
+  } catch (err) {
+    if (lastOfflineErr || isFirestoreOfflineError(err)) {
+      throw lastOfflineErr || err;
+    }
+    // Ignore permission errors on collection query fallback if direct ID lookup didn't match
+    console.warn('Admin lookup fallback query failed:', err);
   }
 
-  const byPhone = await getDocs(
-    query(collection(db, 'user_admin'), where('phone', '==', display), limit(1))
-  );
-  if (!byPhone.empty) {
-    return byPhone.docs[0];
+  if (lastOfflineErr) {
+    throw lastOfflineErr;
   }
 
   return null;
@@ -142,6 +203,12 @@ export async function registerAdminAccount(params: {
   try {
     existingSnap = await findAdminDocSnapshot(cleanNumber);
   } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      throw new AdminAuthError(
+        'SERVICE_UNAVAILABLE',
+        'ডাটাবেজের সাথে সংযোগ স্থাপন করা যাচ্ছে না। অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।'
+      );
+    }
     handleFirestoreError(err, OperationType.GET, path);
   }
 
@@ -154,16 +221,24 @@ export async function registerAdminAccount(params: {
   }
 
   // Hash password securely on the server using salted scrypt
-  const hashRes = await fetch('/api/auth/hash-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ password }),
-  });
-  const hashData = (await hashRes.json()) as { passwordHash?: string; error?: string };
-  if (!hashRes.ok || !hashData.passwordHash) {
+  let hashRes: Response;
+  try {
+    hashRes = await fetch('/api/auth/hash-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+    });
+  } catch {
     throw new AdminAuthError(
-      'VALIDATION_ERROR',
-      hashData.error || 'পাসওয়ার্ড এনক্রিপ্ট করতে সমস্যা হয়েছে।'
+      'SERVICE_UNAVAILABLE',
+      'অথেনটিকেশন সার্ভারের সাথে সংযোগ করা যাচ্ছে না। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+    );
+  }
+  const hashData = await safeJsonResponse<{ passwordHash?: string; error?: string }>(hashRes);
+  if (!hashRes.ok || !hashData?.passwordHash) {
+    throw new AdminAuthError(
+      hashRes.status === 404 || hashRes.status >= 500 ? 'SERVICE_UNAVAILABLE' : 'VALIDATION_ERROR',
+      hashData?.error || 'সার্ভার থেকে পাসওয়ার্ড এনক্রিপ্ট করা যায়নি। Render বা অ্যাক্টিভ সার্ভার থেকে চেষ্টা করুন।'
     );
   }
 
@@ -201,6 +276,18 @@ export async function registerAdminAccount(params: {
       loginCount: typeof existingData?.loginCount === 'number' ? existingData.loginCount : 0,
     };
   } catch (err) {
+    if (isFirestoreQuotaExceededError(err)) {
+      throw new AdminAuthError(
+        'QUOTA_EXCEEDED',
+        'ডাটাবেজের আজকের ফ্রি রাইট লিমিট (২০,০০০ Write/দিন) শেষ হয়ে গেছে। বাংলাদেশ সময় দুপুর ১–২টার পর কোটা রিসেট হলে নতুন অ্যাকাউন্ট সাইনআপ করা যাবে।'
+      );
+    }
+    if (isFirestoreOfflineError(err)) {
+      throw new AdminAuthError(
+        'SERVICE_UNAVAILABLE',
+        'ইন্টারনেট বা ডাটাবেজ সংযোগ বিচ্ছিন্ন। একটু পর আবার চেষ্টা করুন।'
+      );
+    }
     handleFirestoreError(err, OperationType.WRITE, targetPath);
   }
 }
@@ -220,6 +307,12 @@ export async function loginAdminAccount(params: {
   try {
     snap = await findAdminDocSnapshot(cleanNumber);
   } catch (err) {
+    if (isFirestoreOfflineError(err)) {
+      throw new AdminAuthError(
+        'SERVICE_UNAVAILABLE',
+        'ডাটাবেজের সাথে সংযোগ পাওয়া যাচ্ছে না (অফলাইন)। অনুগ্রহ করে ইন্টারনেট চেক করে আবার চেষ্টা করুন।'
+      );
+    }
     handleFirestoreError(err, OperationType.GET, `user_admin/admin_${digits}`);
   }
 
@@ -241,21 +334,36 @@ export async function loginAdminAccount(params: {
   }
 
   // Constant-time server verification BEFORE checking approval status to prevent enumeration
-  const verifyRes = await fetch('/api/auth/verify-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      password,
-      passwordHash: storedHash,
-      userId: snap.id,
-      userNumber: typeof data.userNumber === 'string' ? data.userNumber : cleanNumber,
-    }),
-  });
-  const verifyJson = (await verifyRes.json()) as {
+  let verifyRes: Response;
+  try {
+    verifyRes = await fetch('/api/auth/verify-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        password,
+        passwordHash: storedHash,
+        userId: snap.id,
+        userNumber: typeof data.userNumber === 'string' ? data.userNumber : cleanNumber,
+      }),
+    });
+  } catch {
+    throw new AdminAuthError(
+      'SERVICE_UNAVAILABLE',
+      'অথেনটিকেশন সার্ভারের সাথে সংযোগ করা যাচ্ছে না। কিছুক্ষণ পর আবার চেষ্টা করুন।'
+    );
+  }
+  const verifyJson = await safeJsonResponse<{
     valid?: boolean;
     sessionToken?: string;
     error?: string;
-  };
+  }>(verifyRes);
+
+  if (!verifyJson) {
+    throw new AdminAuthError(
+      'SERVICE_UNAVAILABLE',
+      'লগইন যাচাই সার্ভার (/api/auth) সাড়া দিচ্ছে না। Render বা পূর্ণ সার্ভার মোড থেকে ওয়েবসাইটটি ব্যবহার করুন।'
+    );
+  }
 
   if (!verifyRes.ok || !verifyJson.valid || !verifyJson.sessionToken) {
     throw new AdminAuthError(
@@ -278,7 +386,7 @@ export async function loginAdminAccount(params: {
     );
   }
 
-  const targetPath = `user_admin/${snap.id}`;
+  // Non-blocking audit update so quota limits or transient write failures never lock out approved admins
   const now = serverTimestamp();
   try {
     await updateDoc(doc(db, 'user_admin', snap.id), {
@@ -287,8 +395,8 @@ export async function loginAdminAccount(params: {
       updatedAt: now,
       status: 'approved',
     });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, targetPath);
+  } catch (updateErr) {
+    console.warn('Non-critical loginCount update skipped:', updateErr);
   }
 
   // Persist verified session in 30-day HttpOnly cookie so page refresh keeps admin logged in
@@ -347,20 +455,20 @@ export async function restoreAdminSession(): Promise<{
       cache: 'no-store',
     });
     if (!res.ok) return null;
-    const sessionData = (await res.json()) as {
+    const sessionData = await safeJsonResponse<{
       authenticated?: boolean;
       userId?: string;
       userNumber?: string;
       sessionToken?: string;
-    };
+    }>(res);
 
-    if (!sessionData.authenticated || !sessionData.sessionToken) {
+    if (!sessionData || !sessionData.authenticated || !sessionData.sessionToken) {
       return null;
     }
 
     let snap = null;
     if (sessionData.userId) {
-      const directSnap = await getDoc(doc(db, 'user_admin', sessionData.userId));
+      const directSnap = await getDocWithRetry(doc(db, 'user_admin', sessionData.userId));
       if (directSnap.exists()) {
         snap = directSnap;
       }
@@ -444,16 +552,88 @@ export function subscribeUserAdmins(
   );
 }
 
+export function normalizePhone11(raw?: string | null): string {
+  if (!raw) return '';
+  const cleaned = String(raw).trim().replace(/^u_/i, '');
+  const digits = cleaned.replace(/[^0-9]/g, '');
+  if (digits.startsWith('880') && digits.length >= 13) {
+    return `0${digits.slice(3)}`;
+  }
+  return digits;
+}
+
+export function toEpochMs(val: any): number {
+  if (!val) return 0;
+  try {
+    if (typeof val?.toMillis === 'function') return val.toMillis();
+    if (typeof val?.toDate === 'function') {
+      const d = val.toDate();
+      if (d instanceof Date && !isNaN(d.getTime())) return d.getTime();
+    }
+    if (val instanceof Date && !isNaN(val.getTime())) return val.getTime();
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return val > 1e11 ? val : val * 1000;
+    }
+    if (typeof val?.seconds === 'number') {
+      return val.seconds * 1000 + Math.floor((val.nanoseconds || 0) / 1e6);
+    }
+    if (typeof val === 'string' && val.trim()) {
+      const parsed = Date.parse(val.trim());
+      if (!isNaN(parsed)) return parsed;
+    }
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+export function parseDocTimestamp(item: any): number {
+  if (!item) return 0;
+  const candidate =
+    toEpochMs(item.recordedAt) ||
+    toEpochMs(item.lastSeenAt) ||
+    toEpochMs(item.createdAt) ||
+    toEpochMs(item.updatedAt) ||
+    toEpochMs(item.ts) ||
+    toEpochMs(item.timestamp);
+  if (candidate) return candidate;
+  const dateStr = item.createdAtMs || item.date || item.scheduledDate;
+  if (typeof dateStr === 'string' && dateStr.trim()) {
+    const parsed = Date.parse(dateStr.trim());
+    if (!isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export function sortByNewest<T>(arr: T[]): T[] {
+  return [...arr].sort((a: any, b: any) => {
+    const timeA = parseDocTimestamp(a);
+    const timeB = parseDocTimestamp(b);
+    if (timeA !== timeB) {
+      return timeB - timeA; // descending (newest first)
+    }
+    const idA = String(a.id || a.userId || a.serialNo || '');
+    const idB = String(b.id || b.userId || b.serialNo || '');
+    return idB.localeCompare(idA);
+  });
+}
+
 // 2. Users / Workers
 export function subscribeUsers(onData: (users: ShebaTechUser[]) => void): () => void {
   const colRef = collection(db, 'users');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechUser[] = snap.docs.map((d) => ({
-      userId: d.id,
-      ...(d.data() as Omit<ShebaTechUser, 'userId'>),
-    }));
-    onData(list);
-  });
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const list: ShebaTechUser[] = snap.docs.map((d) => ({
+        userId: d.id,
+        ...(d.data() as Omit<ShebaTechUser, 'userId'>),
+      }));
+      onData(sortByNewest(list));
+    },
+    (err) => {
+      console.error('Failed to subscribe to users:', err);
+    }
+  );
 }
 
 export async function saveUser(user: ShebaTechUser): Promise<void> {
@@ -478,31 +658,308 @@ export async function deleteUserDoc(userId: string): Promise<void> {
   await deleteDoc(doc(db, 'users', userId));
 }
 
-// 3. Live Locations
-export function subscribeLiveLocations(onData: (locs: ShebaTechLiveLocation[]) => void): () => void {
-  const colRef = collection(db, 'live');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechLiveLocation[] = snap.docs.map((d) => ({
-      ...(d.data() as ShebaTechLiveLocation),
-      userId: d.id,
-    }));
-    onData(list);
+function pickFiniteNum(...vals: unknown[]): number | undefined {
+  for (const v of vals) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim() !== '') {
+      const n = Number(v.trim());
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return undefined;
+}
+
+function pickNonEmptyStr(...vals: unknown[]): string | undefined {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return undefined;
+}
+
+export function mapStrTechDocToLiveLocation(
+  docId: string,
+  raw: Record<string, unknown>,
+  ping?: Record<string, unknown>
+): ShebaTechLiveLocation {
+  const docSeenMs = toEpochMs(raw.lastSeenAt || raw.updatedAt || raw.createdAt);
+  const pingSeenMs = toEpochMs(ping?.recordedAt || ping?.deviceTimeMs);
+  const preferPing = ping !== undefined && pingSeenMs >= docSeenMs;
+
+  const pingLat = pickFiniteNum(ping?.latitude, ping?.lat);
+  const pingLng = pickFiniteNum(ping?.longitude, ping?.lng);
+  const docLat = pickFiniteNum(raw.lastLatitude, raw.lat);
+  const docLng = pickFiniteNum(raw.lastLongitude, raw.lng);
+
+  const hasValidPingGeo =
+    pingLat !== undefined && pingLng !== undefined && !(pingLat === 0 && pingLng === 0);
+  const hasValidDocGeo =
+    docLat !== undefined && docLng !== undefined && !(docLat === 0 && docLng === 0);
+
+  const usePingGeo = hasValidPingGeo && (preferPing || !hasValidDocGeo);
+
+  const latNum = usePingGeo ? pingLat! : hasValidDocGeo ? docLat! : NaN;
+  const lngNum = usePingGeo ? pingLng! : hasValidDocGeo ? docLng! : NaN;
+
+  const accNum = usePingGeo
+    ? pickFiniteNum(ping?.accuracyMeters, raw.lastAccuracyMeters)
+    : pickFiniteNum(raw.lastAccuracyMeters, ping?.accuracyMeters);
+
+  const batNum = preferPing
+    ? pickFiniteNum(ping?.batteryPercent, raw.batteryPercent)
+    : pickFiniteNum(raw.batteryPercent, ping?.batteryPercent);
+
+  const networkType = preferPing
+    ? pickNonEmptyStr(ping?.networkType, raw.networkType)
+    : pickNonEmptyStr(raw.networkType, ping?.networkType);
+
+  const provider = preferPing
+    ? pickNonEmptyStr(ping?.provider, raw.provider)
+    : pickNonEmptyStr(raw.provider, ping?.provider);
+
+  const speedMps = preferPing
+    ? pickFiniteNum(ping?.speedMps, raw.lastSpeedMps)
+    : pickFiniteNum(raw.lastSpeedMps, ping?.speedMps);
+
+  const altitudeMeters = preferPing
+    ? pickFiniteNum(ping?.altitudeMeters, raw.lastAltitudeMeters)
+    : pickFiniteNum(raw.lastAltitudeMeters, ping?.altitudeMeters);
+
+  const bearingDeg = preferPing
+    ? pickFiniteNum(ping?.bearingDeg, raw.lastBearingDeg)
+    : pickFiniteNum(raw.lastBearingDeg, ping?.bearingDeg);
+
+  const deviceTimeMs = pickFiniteNum(ping?.deviceTimeMs);
+
+  const tsValue =
+    pingSeenMs > docSeenMs
+      ? ping?.recordedAt || pingSeenMs
+      : raw.lastSeenAt || raw.updatedAt || raw.createdAt || ping?.recordedAt;
+
+  const trackingEnabled = raw.trackingEnabled === true;
+  const phoneStr = pickNonEmptyStr(raw.mobileNumber, raw.phone) || '';
+  const nameStr = pickNonEmptyStr(raw.fullName, raw.name, phoneStr, docId) || docId;
+
+  return {
+    userId: pickNonEmptyStr(raw.userId, docId) || docId,
+    name: nameStr,
+    phone: phoneStr,
+    role: raw.role === 'helper' ? 'helper' : 'technician',
+    lat: Number.isFinite(latNum) ? latNum : NaN,
+    lng: Number.isFinite(lngNum) ? lngNum : NaN,
+    acc: accNum,
+    bat: batNum,
+    ts: tsValue,
+    onDuty: trackingEnabled,
+    trackingEnabled,
+    trackerUid: pickNonEmptyStr(raw.trackerUid, ping?.trackerUid),
+    deviceModel: pickNonEmptyStr(raw.deviceModel),
+    totalUploads: pickFiniteNum(raw.totalUploads),
+    networkType,
+    provider,
+    speedMps,
+    altitudeMeters,
+    bearingDeg,
+    deviceTimeMs,
+    sourceSystem: 'str-tech',
+  };
+}
+
+export function sortStrTechLocations(list: ShebaTechLiveLocation[]): ShebaTechLiveLocation[] {
+  return [...list].sort((a, b) => {
+    const activeA = isTrackerActive(a) ? 1 : 0;
+    const activeB = isTrackerActive(b) ? 1 : 0;
+    if (activeA !== activeB) return activeB - activeA;
+    const msA = toEpochMs(a.ts);
+    const msB = toEpochMs(b.ts);
+    if (msA !== msB) return msB - msA;
+    return (a.name || a.userId).localeCompare(b.name || b.userId);
   });
+}
+
+// 3. Live Locations (Connected directly to Str Tech Tracker Firestore `str-tech`)
+export function subscribeLiveLocations(
+  onData: (locs: ShebaTechLiveLocation[]) => void,
+  onStatus?: (status: StrTechSyncStatus) => void
+): () => void {
+  const usersQuery = query(collection(trackerDb, 'users'), limit(200));
+  const latestUserDocs = new Map<string, Record<string, unknown>>();
+  const latestPingDocs = new Map<string, Record<string, unknown>>();
+  const pingUnsubs = new Map<string, () => void>();
+  let disposed = false;
+
+  onStatus?.({ loading: true, connected: false, error: null, lastSyncedAt: null });
+
+  const emitMerged = () => {
+    if (disposed) return;
+    const list: ShebaTechLiveLocation[] = [];
+    for (const [docId, raw] of latestUserDocs.entries()) {
+      list.push(mapStrTechDocToLiveLocation(docId, raw, latestPingDocs.get(docId)));
+    }
+    onData(sortStrTechLocations(list));
+    onStatus?.({ loading: false, connected: true, error: null, lastSyncedAt: Date.now() });
+  };
+
+  const unsubUsers = onSnapshot(
+    usersQuery,
+    (snap) => {
+      const activeDocIds = new Set<string>();
+      snap.docs.forEach((d) => {
+        activeDocIds.add(d.id);
+        latestUserDocs.set(d.id, d.data() as Record<string, unknown>);
+
+        if (!pingUnsubs.has(d.id)) {
+          const pingQuery = query(
+            collection(trackerDb, 'users', d.id, 'locations'),
+            orderBy('recordedAt', 'desc'),
+            limit(1)
+          );
+          const pingUnsub = onSnapshot(
+            pingQuery,
+            (pingSnap) => {
+              if (!pingSnap.empty) {
+                latestPingDocs.set(d.id, pingSnap.docs[0].data() as Record<string, unknown>);
+              }
+              emitMerged();
+            },
+            (pingErr) => {
+              console.warn(`Str Tech ping listener warning (${d.id}):`, pingErr);
+            }
+          );
+          pingUnsubs.set(d.id, pingUnsub);
+        }
+      });
+
+      // Remove deleted users & clean up their subcollection listeners
+      for (const oldId of Array.from(latestUserDocs.keys())) {
+        if (!activeDocIds.has(oldId)) {
+          latestUserDocs.delete(oldId);
+          latestPingDocs.delete(oldId);
+          const u = pingUnsubs.get(oldId);
+          if (u) u();
+          pingUnsubs.delete(oldId);
+        }
+      }
+
+      emitMerged();
+    },
+    (err) => {
+      console.error('Failed to subscribe to Str Tech tracker locations:', err);
+      onStatus?.({
+        loading: false,
+        connected: false,
+        error: err instanceof Error ? err.message : 'Str Tech database connection failed.',
+        lastSyncedAt: null,
+      });
+    }
+  );
+
+  return () => {
+    disposed = true;
+    unsubUsers();
+    for (const u of pingUnsubs.values()) {
+      u();
+    }
+    pingUnsubs.clear();
+  };
+}
+
+export async function fetchStrTechLiveLocationsOnce(): Promise<ShebaTechLiveLocation[]> {
+  const usersQuery = query(collection(trackerDb, 'users'), limit(200));
+  let snap;
+  try {
+    snap = await getDocsFromServer(usersQuery);
+  } catch {
+    snap = await getDocs(usersQuery);
+  }
+
+  const results = await Promise.all(
+    snap.docs.map(async (d) => {
+      const raw = d.data() as Record<string, unknown>;
+      let ping: Record<string, unknown> | undefined;
+      try {
+        const pingQuery = query(
+          collection(trackerDb, 'users', d.id, 'locations'),
+          orderBy('recordedAt', 'desc'),
+          limit(1)
+        );
+        const pingSnap = await getDocsFromServer(pingQuery).catch(() => getDocs(pingQuery));
+        if (!pingSnap.empty) {
+          ping = pingSnap.docs[0].data() as Record<string, unknown>;
+        }
+      } catch {
+        // Fallback smoothly to root user doc fields if subcollection is empty or unavailable
+      }
+      return mapStrTechDocToLiveLocation(d.id, raw, ping);
+    })
+  );
+
+  return sortStrTechLocations(results);
+}
+
+export async function fetchStrTechLocationTrail(
+  userId: string,
+  maxPoints = 30
+): Promise<Array<{ lat: number; lng: number; tsMs: number }>> {
+  if (!userId) return [];
+  try {
+    const trailQuery = query(
+      collection(trackerDb, 'users', userId, 'locations'),
+      orderBy('recordedAt', 'desc'),
+      limit(maxPoints)
+    );
+    const snap = await getDocs(trailQuery);
+    const points: Array<{ lat: number; lng: number; tsMs: number }> = [];
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const lat = pickFiniteNum(data.latitude, data.lat);
+      const lng = pickFiniteNum(data.longitude, data.lng);
+      if (lat === undefined || lng === undefined || (lat === 0 && lng === 0)) continue;
+      points.push({
+        lat,
+        lng,
+        tsMs: toEpochMs(data.recordedAt || data.deviceTimeMs),
+      });
+    }
+    return points.reverse();
+  } catch (err) {
+    console.warn('Could not load Str Tech location trail:', err);
+    return [];
+  }
 }
 
 // 4. Jobs
 export function subscribeJobs(onData: (jobs: ShebaTechJob[]) => void): () => void {
   const colRef = collection(db, 'jobs');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechJob[] = snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ShebaTechJob, 'id'>),
-    }));
-    onData(list);
-  });
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const list: ShebaTechJob[] = snap.docs.map((d) => {
+        const data = d.data() as Omit<ShebaTechJob, 'id'> & Record<string, unknown>;
+        const resolvedJobId =
+          typeof data.jobId === 'string' && data.jobId.trim()
+            ? data.jobId.trim()
+            : typeof data.jobCode === 'string' && data.jobCode.trim()
+              ? data.jobCode.trim()
+              : undefined;
+        return {
+          id: d.id,
+          ...data,
+          jobId: resolvedJobId,
+        };
+      });
+      onData(sortByNewest(list));
+    },
+    (err) => {
+      console.error('Failed to subscribe to jobs:', err);
+    }
+  );
 }
 
 export async function createJob(jobData: Omit<ShebaTechJob, 'id' | 'createdAt' | 'updatedAt'>): Promise<string> {
+  const cleanJobId = typeof jobData.jobId === 'string' ? jobData.jobId.trim() : '';
+  if (!cleanJobId) {
+    throw new Error('জব আইডি (Job ID) দেওয়া বাধ্যতামূলক — জব আইডি ছাড়া ডাটা পাঠানো যাবে না।');
+  }
   const now = serverTimestamp();
   const payload: Record<string, unknown> = {
     createdAt: now,
@@ -510,9 +967,10 @@ export async function createJob(jobData: Omit<ShebaTechJob, 'id' | 'createdAt' |
   };
   for (const [key, value] of Object.entries(jobData)) {
     if (value !== undefined && value !== '') {
-      payload[key] = value;
+      payload[key] = typeof value === 'string' ? value.trim() : value;
     }
   }
+  payload.jobId = cleanJobId;
   if (typeof payload.customerPhone !== 'string') {
     payload.customerPhone = '';
   }
@@ -555,13 +1013,19 @@ export async function deleteJobDoc(id: string): Promise<void> {
 // 5. Accounts / Ledger
 export function subscribeAccounts(onData: (accs: ShebaTechAccount[]) => void): () => void {
   const colRef = collection(db, 'accounts');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechAccount[] = snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ShebaTechAccount, 'id'>),
-    }));
-    onData(list);
-  });
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const list: ShebaTechAccount[] = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ShebaTechAccount, 'id'>),
+      }));
+      onData(sortByNewest(list));
+    },
+    (err) => {
+      console.error('Failed to subscribe to accounts:', err);
+    }
+  );
 }
 
 export async function updateAccount(id: string, patch: Partial<ShebaTechAccount>): Promise<void> {
@@ -591,13 +1055,19 @@ export async function saveHelperAssignment(assignment: ShebaTechHelperAssignment
 // 7. Salaries
 export function subscribeSalaries(onData: (sals: ShebaTechSalary[]) => void): () => void {
   const colRef = collection(db, 'salaries');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechSalary[] = snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ShebaTechSalary, 'id'>),
-    }));
-    onData(list);
-  });
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const list: ShebaTechSalary[] = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ShebaTechSalary, 'id'>),
+      }));
+      onData(sortByNewest(list));
+    },
+    (err) => {
+      console.error('Failed to subscribe to salaries:', err);
+    }
+  );
 }
 
 export async function saveSalaryRecord(salary: ShebaTechSalary): Promise<void> {
@@ -624,13 +1094,19 @@ export async function deleteSalaryDoc(id: string): Promise<void> {
 // 8. Duty Attendance
 export function subscribeDuty(onData: (duties: ShebaTechDuty[]) => void): () => void {
   const colRef = collection(db, 'duty');
-  return onSnapshot(colRef, (snap) => {
-    const list: ShebaTechDuty[] = snap.docs.map((d) => ({
-      id: d.id,
-      ...(d.data() as Omit<ShebaTechDuty, 'id'>),
-    }));
-    onData(list);
-  });
+  return onSnapshot(
+    colRef,
+    (snap) => {
+      const list: ShebaTechDuty[] = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ShebaTechDuty, 'id'>),
+      }));
+      onData(sortByNewest(list));
+    },
+    (err) => {
+      console.error('Failed to subscribe to duty:', err);
+    }
+  );
 }
 
 // 9. Tracks (Hourly GPS history)
@@ -646,25 +1122,34 @@ export async function getTrackDoc(userId: string, dateStr: string, hourStr: stri
 
 export function isLiveNow(l: ShebaTechLiveLocation): boolean {
   if (!l || !l.ts) return false;
-  const ms = l.ts?.toMillis ? l.ts.toMillis() : (l.ts instanceof Date ? l.ts.getTime() : (typeof l.ts === 'number' ? l.ts : Date.now()));
+  if (l.trackingEnabled === false) return false;
+  const ms = toEpochMs(l.ts);
+  if (!ms) return false;
   const diffMinutes = (Date.now() - ms) / (1000 * 60);
-  return diffMinutes <= 3; // Live if updated within last 3 minutes
+  return diffMinutes <= 5 && diffMinutes >= -5; // Active/Live if updated within last 5 minutes
+}
+
+export function isTrackerActive(l: ShebaTechLiveLocation): boolean {
+  return isLiveNow(l);
 }
 
 export function isTrulyActive(l: ShebaTechLiveLocation): boolean {
-  return isLiveNow(l);
+  return isTrackerActive(l);
 }
 
 export function formatTimeAgo(ts: any): string {
   if (!ts) return 'Unknown';
-  const ms = ts?.toMillis ? ts.toMillis() : (ts instanceof Date ? ts.getTime() : (typeof ts === 'number' ? ts : Date.now()));
-  const diffSec = Math.floor((Date.now() - ms) / 1000);
+  const ms = toEpochMs(ts);
+  if (!ms) return 'Unknown';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 15) return 'Just now';
   if (diffSec < 60) return `${diffSec}s ago`;
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;
   const diffHour = Math.floor(diffMin / 60);
-  return `${diffHour}h ago`;
+  if (diffHour < 24) return `${diffHour}h ago`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay}d ago`;
 }
 
 // 10. Product Details (`product_details` / `productDetails` and candidate collections)
@@ -1258,7 +1743,7 @@ export function subscribeNeedJobRequests(
     if (activeCols.length === 0) {
       activeCols.push(customCollection?.trim() || 'job_needed');
     }
-    onData(merged, activeCols);
+    onData(sortByNewest(merged), activeCols);
   };
 
   const candidates = Array.from(

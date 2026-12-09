@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
   Users,
@@ -7,26 +7,35 @@ import {
   Briefcase,
   Phone,
   MapPin,
-  Clock,
   CheckCircle2,
   ExternalLink,
-  Plus,
   X,
-  Wrench,
   Battery,
   ArrowRight,
-  ShieldCheck,
-  UserCheck,
   UserX,
   Copy,
   Check,
   LocateFixed,
   Loader2,
   AlertCircle,
+  Hash,
+  RefreshCw,
+  Wifi,
 } from 'lucide-react';
 import { FleetMapView, JobAssignmentPrefill } from '../FleetMapView';
-import { ShebaTechLiveLocation, ShebaTechUser, ServiceType, ShebaTechUserAdmin } from '../../types/shebatech';
-import { isLiveNow, formatTimeAgo, createJob } from '../../firebase/shebatechService';
+import {
+  ShebaTechLiveLocation,
+  StrTechSyncStatus,
+  ServiceType,
+  ShebaTechUserAdmin,
+} from '../../types/shebatech';
+import {
+  isLiveNow,
+  isTrackerActive,
+  formatTimeAgo,
+  createJob,
+  toEpochMs,
+} from '../../firebase/shebatechService';
 import { AnimatedSelect, SelectOption } from '../AnimatedSelect';
 import { AnimatedDatePicker } from '../AnimatedDatePicker';
 import { WorkerRecord, Language } from '../../types/ops';
@@ -37,23 +46,40 @@ import {
   extractAndLocateAddress,
 } from '../../utils/locationHelpers';
 import { Tilt3DCard, FloatingIsoCube3D } from './Motion3DPrimitives';
+import { JobIdBadge } from './JobIdBadge';
 
 interface LiveMapTabProps {
   lang: Language;
   liveLocs: ShebaTechLiveLocation[];
-  users: ShebaTechUser[];
+  syncStatus?: StrTechSyncStatus;
+  onRefreshStrTech?: () => Promise<void>;
   currentAdmin?: ShebaTechUserAdmin | null;
   onNavigateToJobs?: (workerId: string) => void;
 }
 
-export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJobs }: LiveMapTabProps) {
+export function LiveMapTab({
+  lang,
+  liveLocs,
+  syncStatus,
+  onRefreshStrTech,
+  currentAdmin,
+  onNavigateToJobs,
+}: LiveMapTabProps) {
   const [filterMode, setFilterMode] = useState<'all' | 'active' | 'inactive'>('all');
   const [rosterSearch, setRosterSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | 'technician' | 'helper'>('all');
+  const [focusRequest, setFocusRequest] = useState<{ workerId: string; nonce: number } | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const mapTopRef = React.useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowTick(Date.now()), 15000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Direct Job Assignment Modal State
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [targetWorker, setTargetWorker] = useState<WorkerRecord | null>(null);
+  const [jobId, setJobId] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [address, setAddress] = useState('');
@@ -68,47 +94,60 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
   const [isLocatingLink, setIsLocatingLink] = useState(false);
   const [modalCopied, setModalCopied] = useState(false);
 
-  const totalWorkers = Math.max(users.length, liveLocs.length);
-  const liveNowList = liveLocs.filter(isLiveNow);
-  const activeCount = liveNowList.length;
+  const totalWorkers = liveLocs.length;
+  const activeCount = useMemo(() => {
+    void nowTick;
+    return liveLocs.filter(isTrackerActive).length;
+  }, [liveLocs, nowTick]);
   const inactiveCount = Math.max(0, totalWorkers - activeCount);
 
-  // Map ALL worker records with coordinates from database (either liveLocs or users)
+  // Build WorkerRecord list strictly from Str Tech database (`str-tech/users` + latest `locations` ping)
   const workerRecords: WorkerRecord[] = useMemo(() => {
-    // Collect all unique user IDs
-    const allUserIds = Array.from(new Set([...users.map((u) => u.userId), ...liveLocs.map((l) => l.userId)]));
+    void nowTick;
+    return liveLocs
+      .map((l) => {
+        const isLive = isLiveNow(l);
+        const isAct = isTrackerActive(l);
+        const seenMs = toEpochMs(l.ts) || null;
+        const timeAgo = formatTimeAgo(l.ts);
 
-    const baseLat = 23.7997;
-    const baseLng = 90.3372;
+        const hasGps = Number.isFinite(Number(l.lat)) && Number.isFinite(Number(l.lng));
+        const lat = hasGps ? Number(l.lat) : null;
+        const lng = hasGps ? Number(l.lng) : null;
 
-    return allUserIds.map((id, idx) => {
-      const u = users.find((x) => x.userId === id);
-      const l = liveLocs.find((x) => x.userId === id);
-      const isLive = l ? isLiveNow(l) : false;
-      const timeAgo = l ? formatTimeAgo(l.ts) : 'Offline';
-
-      // Use reported GPS coordinates or slight offset around central station for unlocated users
-      const hasGps = l && Number.isFinite(Number(l.lat)) && Number.isFinite(Number(l.lng));
-      const lat = hasGps ? Number(l.lat) : baseLat + ((idx * 0.0003) % 0.003);
-      const lng = hasGps ? Number(l.lng) : baseLng + ((idx * 0.0003) % 0.003);
-
-      return {
-        id,
-        name: u?.name || l?.name || id,
-        phone: u?.phone || l?.phone,
-        role: u?.role || l?.role || 'technician',
-        photoUrl: u?.photoUrl,
-        isActive: isLive,
-        statusLabel: isLive ? `Live (${timeAgo})` : `Offline (${timeAgo})`,
-        lat,
-        lng,
-        lastSeenMs: l?.ts?.toMillis ? l.ts.toMillis() : Date.now(),
-        sourceDb: 'firestore-primary' as const,
-        sourcePath: 'live',
-        raw: { ...l, ...u },
-      };
-    });
-  }, [users, liveLocs]);
+        return {
+          id: l.userId,
+          name: l.name || l.phone || l.userId,
+          phone: l.phone,
+          role: l.role || 'technician',
+          isActive: isAct,
+          isLiveNow: isLive,
+          isTrackingActive: l.trackingEnabled === true,
+          statusLabel: isAct ? `অ্যাক্টিভ · ${timeAgo}` : `ইনঅ্যাক্টিভ · ${timeAgo}`,
+          lat,
+          lng,
+          lastSeenMs: seenMs,
+          acc: l.acc,
+          bat: l.bat,
+          trackerUid: l.trackerUid,
+          deviceModel: l.deviceModel,
+          totalUploads: l.totalUploads,
+          networkType: l.networkType,
+          provider: l.provider,
+          speedMps: l.speedMps,
+          sourceDb: 'firestore-primary' as const,
+          sourcePath: 'str-tech/users',
+          raw: { ...l },
+        };
+      })
+      .sort((a, b) => {
+        if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+        const msA = a.lastSeenMs || 0;
+        const msB = b.lastSeenMs || 0;
+        if (msA !== msB) return msB - msA;
+        return a.name.localeCompare(b.name);
+      });
+  }, [liveLocs, nowTick]);
 
   // Filtered workers for the bottom cards section
   const filteredRoster = useMemo(() => {
@@ -116,16 +155,27 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
     return workerRecords.filter((w) => {
       if (filterMode === 'active' && !w.isActive) return false;
       if (filterMode === 'inactive' && w.isActive) return false;
-      if (roleFilter !== 'all' && w.role !== roleFilter) return false;
-      if (q && !w.name.toLowerCase().includes(q) && !(w.phone || '').includes(q)) {
+      if (
+        q &&
+        !w.name.toLowerCase().includes(q) &&
+        !(w.phone || '').includes(q) &&
+        !(w.trackerUid || '').toLowerCase().includes(q)
+      ) {
         return false;
       }
       return true;
     });
-  }, [workerRecords, filterMode, roleFilter, rosterSearch]);
+  }, [workerRecords, filterMode, rosterSearch]);
+
+  const handleFocusOnMap = (workerId: string) => {
+    setFilterMode('all');
+    setFocusRequest({ workerId, nonce: Date.now() });
+    mapTopRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleOpenAssignModal = (worker: WorkerRecord, prefill?: JobAssignmentPrefill) => {
     setTargetWorker(worker);
+    setJobId('');
     setCustomerName(prefill?.customerName || '');
     setCustomerPhone(prefill?.customerPhone || '');
     setAddress(prefill?.address || '');
@@ -158,6 +208,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
 
   const handleCopyModalJobDetails = async () => {
     const msg = buildWorkerShareMessage({
+      jobId: jobId.trim() || null,
       customerName,
       customerPhone,
       fullAddress: address,
@@ -175,12 +226,29 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
 
   const handleAssignJobSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!targetWorker || !customerName || !address) return;
+    const cleanJobId = jobId.trim();
+    if (!cleanJobId) {
+      setAssignError(
+        lang === 'bn'
+          ? 'জব আইডি দেওয়া বাধ্যতামূলক! জব আইডি ছাড়া ডাটা সেন্ড করা যাবে না।'
+          : 'Job ID is required — cannot submit without a Job ID.'
+      );
+      return;
+    }
+    if (!targetWorker || !customerName.trim() || !address.trim()) {
+      setAssignError(
+        lang === 'bn'
+          ? 'গ্রাহকের নাম এবং ঠিকানা অবশ্যই দিতে হবে।'
+          : 'Customer name and address are required.'
+      );
+      return;
+    }
     setIsAssigning(true);
     setAssignError(null);
 
     try {
       await createJob({
+        jobId: cleanJobId,
         assignedTo: targetWorker.id,
         assignedToName: targetWorker.name,
         createdBy: currentAdmin?.id || currentAdmin?.userNumber || 'admin_master',
@@ -198,7 +266,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
       });
 
       setIsAssigning(false);
-      setAssignSuccess(`জব সফলভাবে ${targetWorker.name}-কে বরাদ্দ করা হয়েছে!`);
+      setAssignSuccess(`জব (${cleanJobId}) সফলভাবে ${targetWorker.name}-কে বরাদ্দ করা হয়েছে!`);
     } catch (err: any) {
       setIsAssigning(false);
       setAssignError('Error creating job: ' + (err?.message || 'Unknown error'));
@@ -207,9 +275,70 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
 
   return (
     <MotionConfig reducedMotion="user">
-    <div className="space-y-8 pb-16">
+    <div className="space-y-6 pb-16">
+      {/* 0. Str Tech Live & Active Summary Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+        <button
+          type="button"
+          onClick={() => setFilterMode('all')}
+          className={`text-left p-4 rounded-2xl border transition-all bg-[var(--theme-card)] ${
+            filterMode === 'all'
+              ? 'border-slate-900 dark:border-slate-200 ring-1 ring-slate-900/15 shadow-sm'
+              : 'border-[var(--theme-border)] hover:border-slate-300'
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>{lang === 'bn' ? 'মোট ইউজার (Str Tech)' : 'Total Users (Str Tech)'}</span>
+            <Users className="w-4 h-4 text-slate-400" />
+          </div>
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-slate-900 dark:text-slate-100 mt-1">
+            {totalWorkers}
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFilterMode('active')}
+          className={`text-left p-4 rounded-2xl border transition-all bg-[var(--theme-card)] ${
+            filterMode === 'active'
+              ? 'border-emerald-600 ring-2 ring-emerald-500/25 shadow-sm'
+              : 'border-[var(--theme-border)] hover:border-emerald-300'
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-400 font-semibold">
+            <span>{lang === 'bn' ? 'অ্যাক্টিভ / লাইভ (৫ মি.)' : 'Active / Live (5m)'}</span>
+            <span className="relative flex h-2.5 w-2.5">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500" />
+            </span>
+          </div>
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
+            {activeCount}
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setFilterMode('inactive')}
+          className={`text-left p-4 rounded-2xl border transition-all bg-[var(--theme-card)] ${
+            filterMode === 'inactive'
+              ? 'border-rose-600 ring-2 ring-rose-500/25 shadow-sm'
+              : 'border-[var(--theme-border)] hover:border-rose-300'
+          }`}
+        >
+          <div className="flex items-center justify-between text-xs text-rose-700 dark:text-rose-400 font-semibold">
+            <span>{lang === 'bn' ? 'ইনঅ্যাক্টিভ / অফলাইন' : 'Inactive / Offline'}</span>
+            <UserX className="w-4 h-4 text-rose-500" />
+          </div>
+          <div className="text-2xl font-extrabold font-mono tabular-nums text-rose-600 dark:text-rose-400 mt-1">
+            {inactiveCount}
+          </div>
+        </button>
+      </div>
+
       {/* 1. Master Map Display */}
       <motion.div
+        ref={mapTopRef}
         initial={{ opacity: 0, y: 14 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.35 }}
@@ -220,6 +349,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
           workers={workerRecords}
           statusFilter={filterMode}
           onStatusFilterChange={(f) => setFilterMode(f)}
+          focusRequest={focusRequest}
           onAssignWorker={(w, prefill) => handleOpenAssignModal(w, prefill)}
           onInspectWorker={() => {}}
         />
@@ -239,13 +369,13 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                   <Users className="w-5 h-5" />
                 </div>
                 <h2 className="text-xl font-bold text-slate-900 dark:text-slate-100">
-                  {lang === 'bn' ? 'ফিল্ড কর্মী ও জব অ্যাসাইনমেন্ট তালিকা' : 'Field Staff & Job Assignment Roster'}
+                  {lang === 'bn' ? 'Str Tech লাইভ ট্র্যাকার ও সর্বশেষ অবস্থান' : 'Str Tech Live Tracker & Latest Locations'}
                 </h2>
               </div>
               <p className="text-xs text-slate-500 mt-1 max-w-xl">
                 {lang === 'bn'
-                  ? 'নিচে সকল কর্মীর নাম, জয় এজেন্ট প্রোফাইল ছবি, লাইভ স্ট্যাটাস ও শেষ লোকেশন দেখুন এবং সরাসরি জব অ্যাসাইন করুন।'
-                  : 'Browse all field workers with live photo avatars, GPS location, and assign jobs directly.'}
+                  ? 'এখানে Str Tech অ্যাপে যুক্ত সকল কর্মীর লাইভ ও অ্যাক্টিভ অবস্থা, সর্বশেষ GPS লোকেশন এবং সরাসরি ম্যাপে অবস্থান দেখা যাচ্ছে।'
+                  : 'Real-time connected Str Tech app users with live vs active status and latest updated GPS coordinates.'}
               </p>
             </div>
           </div>
@@ -256,15 +386,15 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder={lang === 'bn' ? 'কর্মী খুঁজুন (নাম বা ফোন)...' : 'Search by name or phone...'}
+                placeholder={lang === 'bn' ? 'নাম, ফোন বা ট্র্যাকার আইডি...' : 'Name, phone or tracker ID...'}
                 value={rosterSearch}
                 onChange={(e) => setRosterSearch(e.target.value)}
                 className="w-full pl-9 pr-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
               />
             </div>
 
-            {/* Filter Pills */}
-            <div className="flex items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 text-xs">
+            {/* Filter Buttons */}
+            <div className="flex flex-wrap items-center p-1 bg-slate-100 dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 text-xs">
               <button
                 type="button"
                 onClick={() => setFilterMode('all')}
@@ -286,7 +416,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <span>সক্রিয় ({activeCount})</span>
+                <span>অ্যাক্টিভ ({activeCount})</span>
               </button>
               <button
                 type="button"
@@ -298,19 +428,49 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                 }`}
               >
                 <span className="w-2 h-2 rounded-full bg-rose-500" />
-                <span>নিষ্ক্রিয় ({inactiveCount})</span>
+                <span>ইনঅ্যাক্টিভ ({inactiveCount})</span>
               </button>
             </div>
+
+            {onRefreshStrTech && (
+              <button
+                type="button"
+                disabled={syncStatus?.loading}
+                onClick={() => void onRefreshStrTech()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-60 transition-colors"
+                title={lang === 'bn' ? 'ডাটা রিফ্রেশ করুন' : 'Refresh data'}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncStatus?.loading ? 'animate-spin text-emerald-600' : ''}`} />
+                <span>{lang === 'bn' ? 'রিফ্রেশ' : 'Refresh'}</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {syncStatus?.error && (
+          <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span className="truncate">{syncStatus.error}</span>
+            </div>
+            {onRefreshStrTech && (
+              <button
+                type="button"
+                onClick={() => void onRefreshStrTech()}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-bold shrink-0"
+              >
+                {lang === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry'}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Worker Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
           {filteredRoster.map((worker, idx) => {
-            const u = users.find((x) => x.userId === worker.id);
             const l = liveLocs.find((x) => x.userId === worker.id);
             const isAct = worker.isActive;
-            const bat = l?.bat ?? 100;
+            const bat = l?.bat;
             const initial = worker.name.slice(0, 2);
 
             return (
@@ -327,28 +487,17 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
               >
                 {/* Top Row: Avatar + Name + Status */}
                 <div className="flex items-start gap-4">
-                  {/* Photo Avatar from Firebase or Initial Circle */}
+                  {/* Initial Circle strictly from Str Tech */}
                   <div className="relative shrink-0">
-                    {worker.photoUrl ? (
-                      <img
-                        src={worker.photoUrl}
-                        alt={worker.name}
-                        referrerPolicy="no-referrer"
-                        className={`w-16 h-16 rounded-full object-cover border-4 shadow-md ${
-                          isAct ? 'border-[#0F766E] ring-4 ring-emerald-400/40' : 'border-[#E11D48]'
-                        }`}
-                      />
-                    ) : (
-                      <div
-                        className={`w-16 h-16 rounded-full flex items-center justify-center font-extrabold text-lg border-4 shadow-md bg-white ${
-                          isAct
-                            ? 'border-[#0F766E] text-slate-900 ring-4 ring-emerald-400/40'
-                            : 'border-[#E11D48] text-[#E11D48]'
-                        }`}
-                      >
-                        {initial}
-                      </div>
-                    )}
+                    <div
+                      className={`w-16 h-16 rounded-full flex items-center justify-center font-extrabold text-lg border-4 shadow-md bg-white ${
+                        isAct
+                          ? 'border-[#0F766E] text-slate-900 ring-4 ring-emerald-400/40'
+                          : 'border-[#E11D48] text-[#E11D48]'
+                      }`}
+                    >
+                      {initial}
+                    </div>
                     {/* Status Badge Pin on Avatar */}
                     {isAct ? (
                       <span className="absolute -bottom-1 -right-1 flex h-4 w-4">
@@ -360,7 +509,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                     )}
                   </div>
 
-                  {/* Name, Role & Phone */}
+                  {/* Name, Tracker UID & Phone */}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
                       <h3 className="text-base font-bold text-slate-900 dark:text-slate-100 truncate">
@@ -373,17 +522,31 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                             : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
                         }`}
                       >
-                        {isAct ? '● লাইভ' : 'অফলাইন'}
+                        {isAct ? '● অ্যাক্টিভ' : 'ইনঅ্যাক্টিভ'}
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2 mt-1">
-                      <span className="text-xs font-semibold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 capitalize">
-                        {worker.role === 'technician' ? 'টেকনিশিয়ান' : 'হেল্পার'}
-                      </span>
-                      {u?.baseSalary && (
-                        <span className="text-xs font-mono text-emerald-600 font-semibold">
-                          ৳ {u.baseSalary.toLocaleString()}
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                      {l?.trackerUid && (
+                        <span className="text-[11px] font-mono font-semibold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                          {l.trackerUid}
+                        </span>
+                      )}
+                      {typeof l?.trackingEnabled === 'boolean' && (
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-lg ${
+                            l.trackingEnabled
+                              ? 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300'
+                              : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
+                        >
+                          <Radio className="w-2.5 h-2.5" />
+                          <span>{l.trackingEnabled ? 'ট্র্যাকিং চালু' : 'ট্র্যাকিং বন্ধ'}</span>
+                        </span>
+                      )}
+                      {l?.deviceModel && (
+                        <span className="text-[11px] text-slate-500 truncate max-w-[150px]">
+                          {l.deviceModel}
                         </span>
                       )}
                     </div>
@@ -397,29 +560,70 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
 
                 {/* Location Details & Telemetry */}
                 <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-100 dark:border-slate-800 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500 flex items-center gap-1">
                       <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                       <span>সর্বশেষ অবস্থান:</span>
                     </span>
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      {worker.lat !== null && worker.lng !== null
-                        ? `${worker.lat.toFixed(4)}, ${worker.lng.toFixed(4)}`
-                        : 'No GPS data'}
-                    </span>
+                    {worker.lat !== null && worker.lng !== null ? (
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${worker.lat},${worker.lng}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono font-semibold text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-1"
+                      >
+                        <span>
+                          {worker.lat.toFixed(5)}, {worker.lng.toFixed(5)}
+                        </span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : (
+                      <span className="font-mono text-slate-400">No GPS data</span>
+                    )}
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
-                    <span className="flex items-center gap-1 font-mono">
-                      <Battery className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>ব্যাটারি: <strong>{bat}%</strong></span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
+                    <span className="flex flex-wrap items-center gap-2 font-mono">
+                      {typeof bat === 'number' && (
+                        <span className="flex items-center gap-1">
+                          <Battery className="w-3.5 h-3.5 text-emerald-600" />
+                          <strong>{bat}%</strong>
+                        </span>
+                      )}
+                      {l?.networkType && (
+                        <span className="flex items-center gap-1 text-blue-600 dark:text-blue-400 font-semibold">
+                          <Wifi className="w-3 h-3" />
+                          <span>{l.networkType}</span>
+                        </span>
+                      )}
+                      {typeof l?.acc === 'number' && (
+                        <span>±{Math.round(l.acc)}m</span>
+                      )}
+                      {typeof l?.speedMps === 'number' && l.speedMps > 0.5 && (
+                        <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                          {Math.round(l.speedMps * 3.6)} km/h
+                        </span>
+                      )}
+                      {typeof l?.totalUploads === 'number' && (
+                        <span>{l.totalUploads} pings</span>
+                      )}
                     </span>
                     <span>আপডেট: <strong>{formatTimeAgo(l?.ts)}</strong></span>
                   </div>
                 </div>
 
-                {/* Action Buttons: Assign Job & View on Tab */}
+                {/* Action Buttons: Focus on Map, Assign Job & View on Tab */}
                 <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleFocusOnMap(worker.id)}
+                    className="py-2.5 px-3 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100 text-blue-700 dark:text-blue-300 text-xs font-bold transition-colors flex items-center gap-1.5"
+                    title="ম্যাপে সর্বশেষ অবস্থান দেখুন"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5" />
+                    <span>ম্যাপে দেখুন</span>
+                  </button>
+
                   {/* Primary Direct Assign Button */}
                   <button
                     type="button"
@@ -427,7 +631,7 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                     className="flex-1 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-md shadow-emerald-600/20 flex items-center justify-center gap-1.5"
                   >
                     <Briefcase className="w-4 h-4" />
-                    <span>জব অ্যাসাইন করুন</span>
+                    <span>জব অ্যাসাইন</span>
                   </button>
 
                   {/* Open in Jobs Tab */}
@@ -435,11 +639,10 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                     <button
                       type="button"
                       onClick={() => onNavigateToJobs(worker.id)}
-                      className="py-2.5 px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors flex items-center gap-1"
+                      className="py-2.5 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors flex items-center gap-1"
                       title="জব ট্যাবে নিয়ে যান"
                     >
                       <ArrowRight className="w-3.5 h-3.5" />
-                      <span>জব ট্যাব</span>
                     </button>
                   )}
                 </div>
@@ -548,9 +751,12 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                 <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center mx-auto">
                   <CheckCircle2 className="w-10 h-10" />
                 </div>
-                <div className="space-y-1">
+                <div className="space-y-2">
                   <h4 className="text-base font-bold text-slate-900 dark:text-slate-100">সফল হয়েছে!</h4>
                   <p className="text-xs text-emerald-600 font-medium">{assignSuccess}</p>
+                  <div className="flex justify-center pt-1">
+                    <JobIdBadge jobId={jobId.trim()} lang={lang} />
+                  </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-2">
@@ -608,6 +814,34 @@ export function LiveMapTab({ lang, liveLocs, users, currentAdmin, onNavigateToJo
                     <span>{assignError}</span>
                   </div>
                 )}
+
+                <div className="p-3 rounded-2xl bg-indigo-50/75 dark:bg-indigo-950/25 border border-indigo-200/90 dark:border-indigo-900/60 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                      <Hash className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                      <span>{st(lang, 'jobIdLabel')} *</span>
+                    </label>
+                    <span className="px-2 py-0.5 rounded-md bg-rose-500/12 text-rose-600 dark:text-rose-400 text-[10px] font-bold">
+                      {lang === 'bn' ? 'বাধ্যতামূলক' : 'Required'}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    placeholder={lang === 'bn' ? 'যেমন: ST-1001 বা যেকোনো জব আইডি লিখুন' : 'e.g. ST-1001'}
+                    value={jobId}
+                    onChange={(e) => {
+                      setJobId(e.target.value);
+                      if (assignError) setAssignError(null);
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono font-bold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {lang === 'bn'
+                      ? 'জব আইডি ছাড়া কোনোভাবেই ডাটা পাঠানো যাবে না।'
+                      : 'Job ID cannot be empty when assigning a job.'}
+                  </p>
+                </div>
 
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">

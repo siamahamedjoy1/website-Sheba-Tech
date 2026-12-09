@@ -31,6 +31,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
 }
 
 export function buildWorkerShareMessage(params: {
+  jobId?: string | null;
   customerName?: string;
   customerPhone?: string;
   fullAddress?: string;
@@ -43,6 +44,9 @@ export function buildWorkerShareMessage(params: {
 }): string {
   const lines: string[] = [];
 
+  if (params.jobId !== undefined) {
+    lines.push(`🆔 জব আইডি: ${params.jobId?.trim() || 'জব আইডি নাই'}`);
+  }
   if (params.customerName?.trim()) {
     lines.push(`👤 গ্রাহকের নাম: ${params.customerName.trim()}`);
   }
@@ -101,7 +105,7 @@ export interface AiGeocodedAddressResult {
 }
 
 const CLIENT_LOCATE_CACHE = new Map<string, AiGeocodedAddressResult>();
-const CLIENT_CACHE_STORAGE_KEY = 'shebatech_locate_cache_v1';
+const CLIENT_CACHE_STORAGE_KEY = 'shebatech_locate_cache_v2';
 const CLIENT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
 function readPersistentClientCache(normalizedKey: string): AiGeocodedAddressResult | null {
@@ -156,7 +160,10 @@ function writePersistentClientCache(normalizedKey: string, value: AiGeocodedAddr
   }
 }
 
-async function defaultBrowserPlacesSearch(query: string): Promise<{
+async function defaultBrowserPlacesSearch(
+  query: string,
+  options?: { isDhakaRegion?: boolean }
+): Promise<{
   lat: number;
   lng: number;
   formattedAddress: string;
@@ -167,29 +174,41 @@ async function defaultBrowserPlacesSearch(query: string): Promise<{
   }
   const placesLib = (await google.maps.importLibrary('places')) as google.maps.PlacesLibrary;
   if (!placesLib?.Place) return null;
-  const { places } = await placesLib.Place.searchByText({
+
+  const request: google.maps.places.SearchByTextRequest = {
     textQuery: query,
     fields: ['id', 'displayName', 'formattedAddress', 'location'],
     region: 'bd',
     language: 'en',
-    locationBias: {
-      center: { lat: 23.88, lng: 90.39 },
-      radius: 45000,
-    },
-    maxResultCount: 3,
-  });
+    maxResultCount: 4,
+    ...(options?.isDhakaRegion
+      ? {
+          locationBias: {
+            center: { lat: 23.88, lng: 90.39 },
+            radius: 45000,
+          },
+        }
+      : {}),
+  };
+
+  const { places } = await placesLib.Place.searchByText(request);
   if (!places?.length) return null;
   const inBangladesh = places.find((p) => {
     if (!p.location) return false;
     const pLat = p.location.lat();
     const pLng = p.location.lng();
-    return pLat >= 20.5 && pLat <= 26.7 && pLng >= 88.0 && pLng <= 92.7;
+    return pLat >= 20.3 && pLat <= 26.75 && pLng >= 88.0 && pLng <= 92.75;
   });
   const match = inBangladesh || places[0];
   if (!match?.location) return null;
+  const lat = match.location.lat();
+  const lng = match.location.lng();
+  if (lat < 20.3 || lat > 26.75 || lng < 88.0 || lng > 92.75) {
+    return null;
+  }
   return {
-    lat: match.location.lat(),
-    lng: match.location.lng(),
+    lat,
+    lng,
     formattedAddress: match.formattedAddress || match.displayName || query,
     placeId: match.id || '',
   };
@@ -197,7 +216,10 @@ async function defaultBrowserPlacesSearch(query: string): Promise<{
 
 export async function extractAndLocateAddress(
   rawText: string,
-  placesSearchFn?: ((query: string) => Promise<{
+  placesSearchFn?: ((
+    query: string,
+    options?: { isDhakaRegion?: boolean }
+  ) => Promise<{
     lat: number;
     lng: number;
     formattedAddress: string;
@@ -211,7 +233,7 @@ export async function extractAndLocateAddress(
     return { ...cached, elapsedMs: Math.max(5, Math.round(performance.now() - startedAt)) };
   }
 
-  // Primary: Single fast server round-trip (Gemini + parallel Places (New) & Geocode v4 for Bangladesh)
+  // Primary: Single fast server round-trip (Direct coords/Maps links + Gemini/Deterministic + Places & OSM/BD fallback)
   const res = await fetch('/api/ai/locate-address', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -227,12 +249,18 @@ export async function extractAndLocateAddress(
     removedDetailsSummary?: string;
     detectedCustomerName?: string;
     detectedCustomerPhone?: string;
+    isDhakaRegion?: boolean;
     lat?: number;
     lng?: number;
     formattedAddress?: string;
     placeId?: string;
     source?: 'places' | 'geocode';
     needsClientGeocode?: boolean;
+    fallbackLat?: number;
+    fallbackLng?: number;
+    fallbackFormattedAddress?: string;
+    fallbackPlaceId?: string;
+    fallbackSource?: 'places' | 'geocode';
     error?: string;
   };
 
@@ -241,6 +269,7 @@ export async function extractAndLocateAddress(
   }
 
   const cleanAddress = data.cleanAddress;
+  const isDhakaRegion = Boolean(data.isDhakaRegion);
   let lat = data.lat;
   let lng = data.lng;
   let formattedAddress = data.formattedAddress || cleanAddress;
@@ -249,7 +278,7 @@ export async function extractAndLocateAddress(
 
   const activePlacesSearch = placesSearchFn || defaultBrowserPlacesSearch;
 
-  // Client Places SDK fallback when server returns needsClientGeocode (e.g. HTTP-referrer key or Place/Housing search)
+  // Client Places SDK lookup when server deferred or needs sharper rooftop/POI lookup
   if (typeof lat !== 'number' || typeof lng !== 'number') {
     const rawCandidates: Array<string | undefined> = [
       cleanAddress,
@@ -261,11 +290,9 @@ export async function extractAndLocateAddress(
       rawCandidates.push(
         /bangladesh/i.test(area)
           ? area
-          : /dhaka|gazipur|uttara|savar|tongi|narayanganj|chattogram|sylhet|rajshahi|khulna|cumilla|bogura|rangpur|barishal|mymensingh/i.test(
-                area
-              )
-            ? `${area}, Bangladesh`
-            : `${area}, Dhaka, Bangladesh`
+          : isDhakaRegion && !/\bdhaka|gazipur|narayanganj\b/i.test(area)
+            ? `${area}, Dhaka, Bangladesh`
+            : `${area}, Bangladesh`
       );
     }
 
@@ -280,9 +307,9 @@ export async function extractAndLocateAddress(
       queries.push(trimmed);
     }
 
-    for (const q of queries) {
+    for (const q of queries.slice(0, 4)) {
       try {
-        const placeMatch = await activePlacesSearch(q);
+        const placeMatch = await activePlacesSearch(q, { isDhakaRegion });
         if (placeMatch) {
           lat = placeMatch.lat;
           lng = placeMatch.lng;
@@ -293,19 +320,31 @@ export async function extractAndLocateAddress(
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        // Never retry further queries if API key / quota rejected the request
         if (/429|403|401|quota|denied|restricted|permission/i.test(msg)) {
-          console.warn('Places fallback aborted due to API auth/quota error:', msg);
+          console.warn('Places lookup aborted due to API auth/quota; using fallback:', msg);
           break;
         }
-        console.warn('Places fallback search failed for query:', q, err);
+        console.warn('Places lookup failed for query:', q, err);
       }
     }
   }
 
+  // Seamless fallback to server-resolved nationwide Bangladesh coordinates (OSM / Photon / 64-District Gazetteer)
+  if (
+    (typeof lat !== 'number' || typeof lng !== 'number') &&
+    typeof data.fallbackLat === 'number' &&
+    typeof data.fallbackLng === 'number'
+  ) {
+    lat = data.fallbackLat;
+    lng = data.fallbackLng;
+    formattedAddress = data.fallbackFormattedAddress || cleanAddress;
+    placeId = data.fallbackPlaceId || '';
+    source = data.fallbackSource || 'geocode';
+  }
+
   if (typeof lat !== 'number' || typeof lng !== 'number') {
     throw new Error(
-      `জয় এজেন্ট ম্যাপে "${cleanAddress}" ঠিকানার অবস্থান পাওয়া যায়নি। দয়া করে নিকটস্থ বড় এলাকা বা রোড/সেক্টর যোগ করুন।`
+      `জয় এজেন্ট "${cleanAddress}" ঠিকানার অবস্থান পাওয়া যায়নি। দয়া করে নিকটস্থ জেলা, উপজেলা বা এলাকার নাম যোগ করুন।`
     );
   }
 

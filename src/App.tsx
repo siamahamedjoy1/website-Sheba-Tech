@@ -36,12 +36,14 @@ import { DutyTab } from './components/shebatech/DutyTab';
 import { ProductDetailsTab } from './components/shebatech/ProductDetailsTab';
 import { NeedJobTab } from './components/shebatech/NeedJobTab';
 import { UserDetailsModal } from './components/shebatech/UserDetailsModal';
+import { JobIdBadge } from './components/shebatech/JobIdBadge';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 import { testConnection } from './firebase/client';
 import {
   subscribeUsers,
   subscribeLiveLocations,
+  fetchStrTechLiveLocationsOnce,
   subscribeJobs,
   subscribeAccounts,
   subscribeSalaries,
@@ -57,6 +59,7 @@ import {
 import {
   ShebaTechUser,
   ShebaTechLiveLocation,
+  StrTechSyncStatus,
   ShebaTechJob,
   ShebaTechAccount,
   ShebaTechSalary,
@@ -169,6 +172,13 @@ export default function App() {
   // Firestore live subscriptions state
   const [users, setUsers] = useState<ShebaTechUser[]>([]);
   const [liveLocs, setLiveLocs] = useState<ShebaTechLiveLocation[]>([]);
+  const [strTechSyncStatus, setStrTechSyncStatus] = useState<StrTechSyncStatus>({
+    loading: true,
+    connected: false,
+    error: null,
+    lastSyncedAt: null,
+  });
+  const [liveTick, setLiveTick] = useState(() => Date.now());
   const [jobs, setJobs] = useState<ShebaTechJob[]>([]);
   const [accounts, setAccounts] = useState<ShebaTechAccount[]>([]);
   const [salaries, setSalaries] = useState<ShebaTechSalary[]>([]);
@@ -283,7 +293,7 @@ export default function App() {
     if (!hasVerifiedSession) return;
 
     const uUnsub = subscribeUsers(setUsers);
-    const lUnsub = subscribeLiveLocations(setLiveLocs);
+    const lUnsub = subscribeLiveLocations(setLiveLocs, setStrTechSyncStatus);
     const jUnsub = subscribeJobs(setJobs);
     const aUnsub = subscribeAccounts(setAccounts);
     const sUnsub = subscribeSalaries(setSalaries);
@@ -354,7 +364,35 @@ export default function App() {
     }
   };
 
-  const liveNowCount = useMemo(() => liveLocs.filter(isLiveNow).length, [liveLocs]);
+  const handleRefreshStrTech = async () => {
+    setStrTechSyncStatus((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const fresh = await fetchStrTechLiveLocationsOnce();
+      setLiveLocs(fresh);
+      setStrTechSyncStatus({
+        loading: false,
+        connected: true,
+        error: null,
+        lastSyncedAt: Date.now(),
+      });
+    } catch (err) {
+      setStrTechSyncStatus((prev) => ({
+        ...prev,
+        loading: false,
+        error: err instanceof Error ? err.message : 'Str Tech refresh failed.',
+      }));
+    }
+  };
+
+  useEffect(() => {
+    const timer = setInterval(() => setLiveTick(Date.now()), 15000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const liveNowCount = useMemo(() => {
+    void liveTick;
+    return liveLocs.filter(isLiveNow).length;
+  }, [liveLocs, liveTick]);
   const pendingJobsList = useMemo(
     () => jobs.filter((j) => j.status === 'pending_approval'),
     [jobs]
@@ -393,6 +431,7 @@ export default function App() {
     const matchedJobs = jobs
       .filter(
         (j) =>
+          (j.jobId || '').toLowerCase().includes(q) ||
           j.customerName.toLowerCase().includes(q) ||
           j.address.toLowerCase().includes(q) ||
           (j.customerPhone || '').includes(q) ||
@@ -852,9 +891,12 @@ export default function App() {
                           }}
                           className="w-full text-left px-3 py-2 rounded-xl hover:bg-[var(--theme-muted)] flex items-center justify-between gap-2 text-xs transition-colors"
                         >
-                          <div className="min-w-0">
-                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {j.customerName}
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {j.customerName}
+                              </span>
+                              <JobIdBadge jobId={j.jobId} lang={lang} variant="compact" />
                             </div>
                             <div className="text-[11px] text-slate-500 truncate">{j.address}</div>
                           </div>
@@ -996,8 +1038,11 @@ export default function App() {
                             onClick={() => handleNavigateToTab('jobs')}
                             className="w-full text-left p-2 rounded-xl hover:bg-[var(--theme-muted)] text-xs transition-colors"
                           >
-                            <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">
-                              {job.customerName} · {job.serviceType.toUpperCase()}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">
+                                {job.customerName} · {job.serviceType.toUpperCase()}
+                              </span>
+                              <JobIdBadge jobId={job.jobId} lang={lang} variant="compact" />
                             </div>
                             <div className="text-[11px] text-slate-500 truncate">{job.address}</div>
                           </button>
@@ -1106,7 +1151,8 @@ export default function App() {
                   <LiveMapTab
                     lang={lang}
                     liveLocs={liveLocs}
-                    users={users}
+                    syncStatus={strTechSyncStatus}
+                    onRefreshStrTech={handleRefreshStrTech}
                     currentAdmin={currentAdmin}
                     onNavigateToJobs={handleNavigateToJobs}
                   />

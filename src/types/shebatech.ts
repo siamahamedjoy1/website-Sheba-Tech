@@ -29,6 +29,24 @@ export interface ShebaTechLiveLocation {
   bat?: number; // 0-100
   ts: any;
   onDuty: boolean;
+  trackingEnabled?: boolean;
+  trackerUid?: string;
+  deviceModel?: string;
+  totalUploads?: number;
+  networkType?: string;
+  provider?: string;
+  speedMps?: number;
+  altitudeMeters?: number;
+  bearingDeg?: number;
+  deviceTimeMs?: number;
+  sourceSystem?: 'str-tech' | 'primary';
+}
+
+export interface StrTechSyncStatus {
+  loading: boolean;
+  connected: boolean;
+  error: string | null;
+  lastSyncedAt: number | null;
 }
 
 export type JobStatus =
@@ -44,6 +62,7 @@ export type JobSource = 'admin' | 'worker';
 
 export interface ShebaTechJob {
   id?: string;
+  jobId?: string;
   assignedTo: string;
   assignedToName: string;
   createdBy: string;

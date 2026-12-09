@@ -30,11 +30,12 @@ import {
   ShebaTechDuty,
   ShebaTechUserAdmin,
 } from '../../types/shebatech';
-import { isLiveNow, formatTimeAgo } from '../../firebase/shebatechService';
+import { isLiveNow, formatTimeAgo, normalizePhone11 } from '../../firebase/shebatechService';
 import type { ShebaTab } from '../../App';
 import { AnimatedDatePicker } from '../AnimatedDatePicker';
 import { AnimatedMonthPicker } from '../AnimatedMonthPicker';
 import { AnimatedSelect, SelectOption } from '../AnimatedSelect';
+import { JobIdBadge } from './JobIdBadge';
 
 interface OverviewTabProps {
   lang: 'bn' | 'en';
@@ -278,7 +279,12 @@ export function OverviewTab({
         (typeof rawUser?.avatarUrl === 'string' ? rawUser.avatarUrl : undefined) ||
         (typeof rawUser?.photo === 'string' ? rawUser.photo : undefined);
 
-      const liveEntry = liveLocs.find((l) => l.userId === tech.userId);
+      const techPhone = normalizePhone11(tech.phone) || normalizePhone11(tech.userId);
+      const liveEntry = liveLocs.find(
+        (l) =>
+          l.userId === tech.userId ||
+          (techPhone && (normalizePhone11(l.phone) === techPhone || normalizePhone11(l.userId) === techPhone))
+      );
       const isOnline = Boolean(liveEntry && isLiveNow(liveEntry));
 
       return {
@@ -362,7 +368,12 @@ export function OverviewTab({
   // Team Collaboration rows merging Firestore `users`, `liveLocs`, and `jobs`
   const teamCollaborationRows = useMemo(() => {
     return users.slice(0, 5).map((u) => {
-      const liveEntry = liveLocs.find((l) => l.userId === u.userId);
+      const uPhone = normalizePhone11(u.phone) || normalizePhone11(u.userId);
+      const liveEntry = liveLocs.find(
+        (l) =>
+          l.userId === u.userId ||
+          (uPhone && (normalizePhone11(l.phone) === uPhone || normalizePhone11(l.userId) === uPhone))
+      );
       const isOnline = liveEntry ? isLiveNow(liveEntry) : false;
       const activeJob = jobs.find(
         (j) =>
@@ -420,6 +431,7 @@ export function OverviewTab({
         isOnline,
         battery: liveEntry?.bat,
         taskSummary,
+        currentJob: activeJob || latestCompleted || null,
         statusLabel,
         statusTone,
       };
@@ -1199,6 +1211,9 @@ export function OverviewTab({
 
             {priorityReminderJob ? (
               <div className="mt-4 space-y-2">
+                <div>
+                  <JobIdBadge jobId={priorityReminderJob.jobId} lang={lang} variant="compact" />
+                </div>
                 <div className="text-lg font-extrabold text-[var(--theme-accent-text)] leading-snug">
                   {priorityReminderJob.customerName} —{' '}
                   {priorityReminderJob.serviceType.toUpperCase()}
@@ -1289,7 +1304,7 @@ export function OverviewTab({
           </div>
 
           <div className="divide-y divide-[var(--theme-border)]">
-            {teamCollaborationRows.map(({ user, battery, taskSummary, statusLabel, statusTone }) => (
+            {teamCollaborationRows.map(({ user, battery, taskSummary, currentJob, statusLabel, statusTone }) => (
               <div
                 key={user.userId}
                 onClick={() => onInspectUser?.(user.userId)}
@@ -1318,6 +1333,11 @@ export function OverviewTab({
                         <span className="font-mono"> · Bat {battery}%</span>
                       )}
                     </div>
+                    {currentJob && (
+                      <div className="mt-1">
+                        <JobIdBadge jobId={currentJob.jobId} lang={lang} variant="compact" />
+                      </div>
+                    )}
                   </div>
                 </div>
                 <span
@@ -1523,11 +1543,14 @@ export function OverviewTab({
                 key={job.id}
                 className="py-3 first:pt-1 last:pb-0 flex items-center justify-between gap-3"
               >
-                <div className="min-w-0">
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                    {job.customerName}
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {job.customerName}
+                    </span>
+                    <JobIdBadge jobId={job.jobId} lang={lang} variant="compact" />
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                     {job.address} ·{' '}
                     <span className="font-semibold text-[var(--theme-accent-text)] uppercase">
                       {job.serviceType}
